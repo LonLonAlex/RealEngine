@@ -313,8 +313,12 @@ fn execute_luau_scripts(
     package: Res<GamePackage>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    callbacks: Res<RuntimeScriptCallbacks>,
     mut log: ResMut<RuntimeScriptLog>,
 ) {
+    if let Ok(mut map) = callbacks.0.lock() {
+        map.clear();
+    }
     if package.scripts.is_empty() {
         return;
     }
@@ -343,6 +347,15 @@ fn execute_luau_scripts(
         })?;
         lua.globals().set("warn", warn_fn)?;
 
+        let callback_map = Arc::clone(&callbacks.0);
+        let on_button_click = lua.create_function(move |_, (button_name, source): (String, String)| {
+            if let Ok(mut handlers) = callback_map.lock() {
+                handlers.insert(button_name, source);
+            }
+            Ok(())
+        })?;
+        lua.globals().set("on_button_click", on_button_click)?;
+
         let spawn_queue = Arc::clone(&queue);
         let spawn_part = lua.create_function(move |_, (name, x, y, z): (String, f64, f64, f64)| {
             if let Ok(mut items) = spawn_queue.lock() {
@@ -358,11 +371,8 @@ fn execute_luau_scripts(
         workspace.set("spawn_part", spawn_part)?;
         lua.globals().set("workspace", workspace)?;
 
-        let task = lua.create_table()?;
-        task.set("wait", lua.create_function(|_, seconds: Option<f64>| Ok(seconds.unwrap_or(0.0)))?)?;
-        task.set("spawn", lua.create_function(|_, function: mlua::Function| function.call::<()>(()))?)?;
-        lua.globals().set("task", task)?;
-
+        // Do not fake task.wait/task.spawn synchronously: doing so would turn
+        // common Roblox while-wait loops into an infinite startup loop.
         for script in package.scripts.iter().filter(|script| script.class_name != "ModuleScript") {
             match lua.load(&script.source).set_name(&script.name).exec() {
                 Ok(()) => log.lines.push(format!("✓ Luau: {} ({})", script.name, script.class_name)),
