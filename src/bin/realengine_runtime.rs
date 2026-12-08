@@ -3,14 +3,14 @@ mod game_format;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use bevy::{
-    image::ImageAddressMode,
+    image::{ImageAddressMode, ImageSamplerDescriptor},
     math::Affine2,
     input::mouse::{MouseMotion, MouseWheel},
     prelude::*,
     render::mesh::Indices,
     render::render_asset::RenderAssetUsages,
     render::render_resource::{Extent3d, PrimitiveTopology, TextureDimension, TextureFormat},
-    render::texture::{ImagePlugin, ImageSamplerDescriptor},
+    render::texture::ImagePlugin,
 };
 use bevy_egui::{egui, EguiContexts, EguiPlugin};
 use game_format::{GameAvatar, GamePackage, GeometryKind};
