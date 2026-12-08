@@ -3,6 +3,7 @@ mod game_format;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use bevy::{
+    math::Affine2,
     input::mouse::{MouseMotion, MouseWheel},
     prelude::*,
     render::mesh::Indices,
@@ -465,6 +466,23 @@ fn make_metallic_roughness_image(
     ))
 }
 
+fn face_uv_scale(texture: &game_format::GameTexture, half_size: Vec3) -> Vec2 {
+    if !texture.tiled {
+        return Vec2::ONE;
+    }
+
+    let (width, height) = match texture.face {
+        0 | 3 => (half_size.z * 2.0, half_size.y * 2.0), // Right / Left
+        2 | 4 => (half_size.x * 2.0, half_size.y * 2.0), // Back / Front
+        _ => (half_size.x * 2.0, half_size.z * 2.0),     // Top / Bottom
+    };
+
+    Vec2::new(
+        (width / texture.studs_per_tile_u.max(0.01)).max(0.01),
+        (height / texture.studs_per_tile_v.max(0.01)).max(0.01),
+    )
+}
+
 fn setup_game(
     mut commands: Commands,
     package: Res<GamePackage>,
@@ -525,7 +543,8 @@ fn setup_game(
         ([u8; 4], Option<String>, Option<String>, Option<String>),
         Handle<StandardMaterial>,
     >::new();
-    let mut decal_material_cache = HashMap::<String, Handle<StandardMaterial>>::new();
+    let mut decal_material_cache =
+        HashMap::<(String, u32, u32, [u8; 4], u8), Handle<StandardMaterial>>::new();
     let decal_mesh = meshes.add(Plane3d::default().mesh().size(2.0, 2.0));
 
     for object in &package.objects {
@@ -604,26 +623,43 @@ fn setup_game(
             Name::new(object.name.clone()),
         )).id();
 
+        let part_half_size = Vec3::from_array(object.half_size);
         for face_texture in &object.face_textures {
             if let Some(texture) = texture_handles.0.get(&face_texture.asset_id) {
-                let decal_material = if let Some(existing) = decal_material_cache.get(&face_texture.asset_id) {
+                let uv_scale = face_uv_scale(face_texture, part_half_size);
+                let tint = face_texture.color.map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8);
+                let alpha = ((1.0 - face_texture.transparency.clamp(0.0, 1.0)) * 255.0).round() as u8;
+                let cache_key = (
+                    face_texture.asset_id.clone(),
+                    uv_scale.x.to_bits(),
+                    uv_scale.y.to_bits(),
+                    tint,
+                    alpha,
+                );
+                let decal_material = if let Some(existing) = decal_material_cache.get(&cache_key) {
                     existing.clone()
                 } else {
                     let handle = materials.add(StandardMaterial {
-                        base_color: Color::WHITE,
+                        base_color: Color::srgba(
+                            face_texture.color[0],
+                            face_texture.color[1],
+                            face_texture.color[2],
+                            1.0 - face_texture.transparency.clamp(0.0, 1.0),
+                        ),
                         base_color_texture: Some(texture.clone()),
+                        uv_transform: Affine2::from_scale(uv_scale),
                         alpha_mode: AlphaMode::Blend,
                         unlit: true,
                         cull_mode: None,
                         ..default()
                     });
-                    decal_material_cache.insert(face_texture.asset_id.clone(), handle.clone());
+                    decal_material_cache.insert(cache_key, handle.clone());
                     handle
                 };
                 let decal = commands.spawn((
                     Mesh3d(decal_mesh.clone()),
                     MeshMaterial3d(decal_material),
-                    face_transform(face_texture.face, Vec3::from_array(object.half_size)),
+                    face_transform(face_texture.face, part_half_size),
                     Name::new(format!("Texture {} / {}", object.name, face_texture.asset_id)),
                 )).id();
                 commands.entity(decal).set_parent(entity);
