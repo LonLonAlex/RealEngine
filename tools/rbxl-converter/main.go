@@ -79,8 +79,7 @@ func run(args []string) error {
 		root, warnings, err = (rbxlx.Decoder{}).Decode(input)
 	}
 	if warnings != nil {
-		fmt.Fprintf(os.Stderr, "Roblox place decoder warning: %v
-", warnings)
+		fmt.Fprintf(os.Stderr, "Roblox place decoder warning: %v\n", warnings)
 	}
 	if err != nil {
 		return fmt.Errorf("decode Roblox place: %w", err)
@@ -104,8 +103,7 @@ func run(args []string) error {
 	} else {
 		downloaded, failed := collectAndDownloadAssets(root, assetsDir, apiKey)
 		fmt.Fprintf(os.Stderr,
-			"Asset cache: %d downloaded, %d unavailable or not authorized.
-",
+			"Asset cache: %d downloaded, %d unavailable or not authorized.\n",
 			downloaded, failed)
 	}
 
@@ -126,8 +124,7 @@ func run(args []string) error {
 
 	warnings, err = (rbxlx.Encoder{}).Encode(output, root)
 	if warnings != nil {
-		fmt.Fprintf(os.Stderr, "RBXLX encoder warning: %v
-", warnings)
+		fmt.Fprintf(os.Stderr, "RBXLX encoder warning: %v\n", warnings)
 	}
 	if err != nil {
 		return fmt.Errorf("encode RBXLX: %w", err)
@@ -136,8 +133,7 @@ func run(args []string) error {
 		return fmt.Errorf("flush output: %w", err)
 	}
 	keepOutput = true
-	fmt.Printf("Imported %s -> %s (%d root instance(s))
-",
+	fmt.Printf("Imported %s -> %s (%d root instance(s))\n",
 		inputPath, outputPath, len(root.Instances))
 	return nil
 }
@@ -230,8 +226,7 @@ func collectAndDownloadAssets(root *rbxfile.Root, assetsDir, apiKey string) (dow
 			}
 			seen[assetID] = true
 			if len(seen) > maxAssetCount {
-				fmt.Fprintf(os.Stderr, "Asset limit (%d) reached; remaining cloud IDs are left unchanged.
-", maxAssetCount)
+				fmt.Fprintf(os.Stderr, "Asset limit (%d) reached; remaining cloud IDs are left unchanged.\n", maxAssetCount)
 				return
 			}
 
@@ -241,8 +236,7 @@ func collectAndDownloadAssets(root *rbxfile.Root, assetsDir, apiKey string) (dow
 				relativePath, err = downloadAsset(client, apiKey, assetID, assetsDir)
 				if err != nil {
 					failed++
-					fmt.Fprintf(os.Stderr, "Asset %s not cached: %v
-", assetID, err)
+					fmt.Fprintf(os.Stderr, "Asset %s not cached: %v\n", assetID, err)
 					continue
 				}
 				cache[assetID] = relativePath
