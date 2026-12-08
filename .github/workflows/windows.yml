@@ -43,6 +43,13 @@ jobs:
           New-Item -ItemType Directory -Force "../../build/bin/Release" | Out-Null
           go build -trimpath -ldflags="-s -w" -o "../../build/bin/Release/RBX2RBXLX.exe" .
 
+      - name: Build Roblox sign-in helper
+        shell: pwsh
+        working-directory: tools/roblox-auth
+        run: |
+          New-Item -ItemType Directory -Force "../../build/bin/Release" | Out-Null
+          go build -trimpath -ldflags="-s -w -H=windowsgui" -o "../../build/bin/Release/RBX2EXEAuth.exe" .
+
       - name: Configure C++ engine
         run: cmake -S . -B build -A x64
 
@@ -88,5 +95,6 @@ jobs:
             build/bin/Release/RBX2EXE.exe
             build/bin/Release/CondeCodePlayer.exe
             build/bin/Release/RBX2RBXLX.exe
+            build/bin/Release/RBX2EXEAuth.exe
           if-no-files-found: error
           retention-days: 30
