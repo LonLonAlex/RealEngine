@@ -518,6 +518,7 @@ Replace-Once $editorHeaderPath @'
 Replace-Once $editorPath '#include <fstream>' @'
 #include <fstream>
 #include <nlohmann/json.hpp>
+#include <shellapi.h>
 #pragma comment(lib, "Shell32.lib")
 '@ "Roblox sign-in JSON support"
 
