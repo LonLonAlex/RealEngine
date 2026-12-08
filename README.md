@@ -2,7 +2,7 @@
 
 **RealEngine** — самостоятельный 3D-редактор и игровой движок на Rust с интерфейсом, вдохновлённым Roblox Studio.
 
-## RealEngine Studio 0.3.0
+## RealEngine Studio 0.4.0
 
 - 3D-сцена с сеткой, освещением и выделением объектов.
 - Выбор деталей непосредственно щелчком в окне сцены или через Explorer.
@@ -22,7 +22,16 @@
 
 Текущая версия переносит стандартные BasePart-подобные объекты, их Position/CFrame, Size, Color и Anchored. `Part` поддерживает Block, Ball и Cylinder. Исходники `Script`, `LocalScript` и `ModuleScript` копируются в Script Editor как Luau-документы.
 
-Ограничения импорта: MeshPart, UnionOperation, WedgePart, CornerWedgePart, TrussPart, SpawnLocation и Seat пока показываются как блоки-прокси без исходной геометрии; Terrain, текстуры, эффекты, UI, constraints, joints, модели/папки и полная иерархия пока не воспроизводятся один-в-один. Roblox API (`game`, `workspace`, Services, RemoteEvents и т. п.) не является совместимым API RealEngine, поэтому перенесённые скрипты нужно адаптировать.
+### Текстуры и производительность
+
+- Импортёр читает `MeshPart.TextureID`, `SurfaceAppearance.ColorMap`, а также дочерние `Decal` и `Texture` с указанием исходной стороны детали.
+- Публичные числовые Roblox asset ID скачиваются через Asset Delivery в фоне, не блокируя редактор. Повторные загрузки берутся из дискового кэша `%LOCALAPPDATA%/RealEngine/Cache/RobloxTextures`.
+- Исходные файлы сохраняются в кэше, а предпросмотр ограничивается размером 2048×2048 для экономии видеопамяти.
+- Примитивные Mesh и одинаковые материалы переиспользуются; Explorer рисует только видимые строки, Edit mode не запускает симуляцию, realtime shadows выключены для тяжёлых миров.
+
+Roblox может не отдавать приватные, удалённые или ограниченные права доступа ассеты. Такие ID останутся без изображения. Полная совместимость с `rbxasset://`, тайлингом Roblox Texture, UV-развёртками и картами Normal/Roughness/Metalness пока не реализована.
+
+Ограничения импорта: MeshPart, UnionOperation, WedgePart, CornerWedgePart, TrussPart, SpawnLocation и Seat пока показываются как блоки-прокси без исходной геометрии; Terrain, эффекты, UI, constraints, joints, модели/папки и полная иерархия пока не воспроизводятся один-в-один. Roblox API (`game`, `workspace`, Services, RemoteEvents и т. п.) не является совместимым API RealEngine, поэтому перенесённые скрипты нужно адаптировать.
 
 После импорта сохрани сцену как `.realproj`. **Текущий workflow собирает редактор RealEngine.exe; отдельная упаковка импортированной игры в самостоятельный Game.exe — следующий этап и пока не реализована.**
 
@@ -49,6 +58,7 @@ Windows executable: `target/release/RealEngine.exe`.
 - bevy_egui
 - Luau via mlua
 - rbx-dom (`rbx_binary`, `rbx_xml`) for Roblox place parsing
+- reqwest + image for asynchronous Roblox texture downloads
 - Serde / JSON
 
 RealEngine — самостоятельный движок, а не форк Roblox Studio.
