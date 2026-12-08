@@ -158,22 +158,82 @@ fn read_place(path: &Path) -> Result<WeakDom, String> {
     }
 }
 
-fn build_package(path: &Path) -> Result<GamePackage, String> {
+fn read_float(instance: &rbx_dom_weak::Instance, property: &str, fallback: f32) -> f32 {
+    match instance.properties.get(&ustr(property)) {
+        Some(Variant::Float32(value)) => *value,
+        Some(Variant::Float64(value)) => *value as f32,
+        Some(Variant::Int32(value)) => *value as f32,
+        Some(Variant::Int64(value)) => *value as f32,
+        _ => fallback,
+    }
+}
+
+fn read_int(instance: &rbx_dom_weak::Instance, property: &str, fallback: i32) -> i32 {
+    match instance.properties.get(&ustr(property)) {
+        Some(Variant::Int32(value)) => *value,
+        Some(Variant::Int64(value)) => *value as i32,
+        Some(Variant::EnumItem(value)) => value.value as i32,
+        Some(Variant::Enum(value)) => value.to_u32() as i32,
+        _ => fallback,
+    }
+}
+
+fn read_udim2(instance: &rbx_dom_weak::Instance, property: &str, fallback: [f32; 4]) -> [f32; 4] {
+    match instance.properties.get(&ustr(property)) {
+        Some(Variant::UDim2(value)) => [
+            value.x.scale,
+            value.x.offset as f32,
+            value.y.scale,
+            value.y.offset as f32,
+        ],
+        _ => fallback,
+    }
+}
+
+fn read_vector2(instance: &rbx_dom_weak::Instance, property: &str, fallback: [f32; 2]) -> [f32; 2] {
+    match instance.properties.get(&ustr(property)) {
+        Some(Variant::Vector2(value)) => [value.x, value.y],
+        _ => fallback,
+    }
+}
+
+fn read_gui_string(instance: &rbx_dom_weak::Instance, property: &str) -> String {
+    match instance.properties.get(&ustr(property)) {
+        Some(Variant::String(value)) => value.clone(),
+        _ => String::new(),
+    }
+}
+
+fn is_gui_object(class: &str) -> bool {
+    matches!(
+        class,
+        "Frame" | "ScrollingFrame" | "TextLabel" | "TextButton" | "TextBox"
+            | "ImageLabel" | "ImageButton" | "CanvasGroup" | "VideoFrame"
+            | "ViewportFrame"
+    )
+}
+
+fn build_package(path: &Path, api_key: Option<&str>) -> Result<GamePackage, String> {
     let dom = read_place(path)?;
     let mut objects = Vec::new();
-    let mut gui = Vec::new();
-    let mut script_names = Vec::new();
+    let mut gui = Vec::<GameGuiElement>::new();
+    let mut scripts = Vec::<GameScript>::new();
     let mut warnings = Vec::new();
     let mut part_indices = HashMap::<Ref, usize>::new();
+    let mut gui_indices = HashMap::<Ref, usize>::new();
     let mut texture_ids = HashSet::<String>::new();
     let mut unsupported_mesh_count = 0usize;
+    let mut unsupported_gui_count = 0usize;
 
     for instance in dom.descendants() {
         let class = instance.class.as_str();
+
         if is_part(class) {
             let (position, rotation) = read_transform(instance);
             let size = read_vector3(instance, "Size").unwrap_or(Vec3::splat(2.0));
-            let color = read_color(instance, "Color", [0.64, 0.64, 0.68, 1.0]);
+            let transparency = read_float(instance, "Transparency", 0.0).clamp(0.0, 1.0);
+            let mut color = read_color(instance, "Color", [0.64, 0.64, 0.68, 1.0]);
+            color[3] = 1.0 - transparency;
             let texture = ["TextureID", "TextureId"]
                 .iter()
                 .find_map(|property| read_asset_id(instance, property));
@@ -193,36 +253,93 @@ fn build_package(path: &Path) -> Result<GamePackage, String> {
                 rotation: rotation.to_array(),
                 half_size: (size * 0.5).max(Vec3::splat(0.025)).to_array(),
                 color,
+                transparency,
                 anchored: read_bool(instance, "Anchored", true),
                 texture_asset_id: texture,
+                face_textures: Vec::new(),
                 spawn_location: class == "SpawnLocation",
             });
             continue;
         }
 
-        if matches!(class, "TextLabel" | "TextButton" | "TextBox" | "Frame" | "ImageLabel" | "ImageButton") {
-            let fallback_text = if class == "Frame" { String::new() } else { instance.name.clone() };
-            gui.push(GameGuiElement {
+        if class == "ScreenGui" || is_gui_object(class) {
+            let is_screen_gui = class == "ScreenGui";
+            let parent_index = gui_indices.get(&instance.parent()).copied();
+            let inherited_order = parent_index
+                .and_then(|index| gui.get(index).map(|item| item.display_order))
+                .unwrap_or(0);
+            let display_order = if is_screen_gui {
+                read_int(instance, "DisplayOrder", 0)
+            } else {
+                inherited_order
+            };
+            let image = if matches!(class, "ImageLabel" | "ImageButton") {
+                ["Image", "ImageContent"].iter().find_map(|property| read_asset_id(instance, property))
+            } else {
+                None
+            };
+            if let Some(id) = &image {
+                texture_ids.insert(id.clone());
+            }
+
+            let element = GameGuiElement {
                 class_name: class.to_string(),
                 name: instance.name.clone(),
-                text: read_string(instance, "Text").unwrap_or(fallback_text),
-                text_color: read_color(instance, "TextColor3", [1.0, 1.0, 1.0, 1.0]),
-                background_color: read_color(instance, "BackgroundColor3", [0.12, 0.14, 0.18, 0.92]),
+                parent_index,
+                is_screen_gui,
+                enabled: read_bool(instance, "Enabled", true),
+                position: if is_screen_gui { [0.0, 0.0, 0.0, 0.0] } else { read_udim2(instance, "Position", [0.0, 0.0, 0.0, 0.0]) },
+                size: if is_screen_gui { [1.0, 0.0, 1.0, 0.0] } else { read_udim2(instance, "Size", [0.0, 100.0, 0.0, 30.0]) },
+                anchor_point: read_vector2(instance, "AnchorPoint", [0.0, 0.0]),
+                rotation: read_float(instance, "Rotation", 0.0),
+                z_index: read_int(instance, "ZIndex", 1),
+                display_order,
                 visible: read_bool(instance, "Visible", true),
-            });
-            if class == "ImageLabel" || class == "ImageButton" {
-                if read_asset_id(instance, "Image").is_some() {
-                    warnings.push(format!("GUI image '{}' is referenced but image layout/rendering is not implemented yet.", instance.name));
-                }
-            }
+                background_color: read_color(instance, "BackgroundColor3", [0.0, 0.0, 0.0, 1.0]),
+                background_transparency: read_float(instance, "BackgroundTransparency", if matches!(class, "Frame" | "ScrollingFrame") { 0.0 } else { 1.0 }).clamp(0.0, 1.0),
+                border_color: read_color(instance, "BorderColor3", [0.1, 0.1, 0.1, 1.0]),
+                border_size: read_int(instance, "BorderSizePixel", 1).max(0) as f32,
+                text: read_gui_string(instance, "Text"),
+                text_color: read_color(instance, "TextColor3", [1.0, 1.0, 1.0, 1.0]),
+                text_transparency: read_float(instance, "TextTransparency", 0.0).clamp(0.0, 1.0),
+                text_size: read_float(instance, "TextSize", 14.0).clamp(6.0, 128.0),
+                text_x_alignment: read_int(instance, "TextXAlignment", 0),
+                text_y_alignment: read_int(instance, "TextYAlignment", 1),
+                text_wrapped: read_bool(instance, "TextWrapped", false),
+                text_scaled: read_bool(instance, "TextScaled", false),
+                image_asset_id: image,
+                image_transparency: read_float(instance, "ImageTransparency", 0.0).clamp(0.0, 1.0),
+            };
+            let index = gui.len();
+            gui.push(element);
+            gui_indices.insert(instance.referent(), index);
             continue;
         }
 
         if matches!(class, "Script" | "LocalScript" | "ModuleScript") {
-            script_names.push(format!("{} / {}", class, instance.name));
+            if let Some(Variant::String(source)) = instance.properties.get(&ustr("Source")) {
+                scripts.push(GameScript {
+                    class_name: class.to_string(),
+                    name: instance.name.clone(),
+                    source: source.clone(),
+                });
+            } else {
+                warnings.push(format!("Script '{}' has no readable Source property and was not embedded.", instance.name));
+            }
+            continue;
+        }
+
+        if matches!(
+            class,
+            "UIListLayout" | "UIGridLayout" | "UIPadding" | "UICorner" | "UIStroke"
+                | "UIGradient" | "UIScale" | "UIAspectRatioConstraint" | "UISizeConstraint"
+                | "UITextSizeConstraint"
+        ) {
+            unsupported_gui_count += 1;
         }
     }
 
+    // Attach every direct Decal/Texture and SurfaceAppearance map to its owning BasePart.
     for instance in dom.descendants() {
         let class = instance.class.as_str();
         if !matches!(class, "Decal" | "Texture" | "SurfaceAppearance") {
@@ -231,70 +348,87 @@ fn build_package(path: &Path) -> Result<GamePackage, String> {
         let Some(index) = part_indices.get(&instance.parent()).copied() else {
             continue;
         };
-        if objects[index].texture_asset_id.is_some() {
-            continue;
-        }
-        let properties: &[&str] = if class == "SurfaceAppearance" {
-            &["ColorMap", "ColorMapContent"]
-        } else {
-            &["Texture", "TextureContent"]
-        };
-        if let Some(id) = properties.iter().find_map(|property| read_asset_id(instance, property)) {
+
+        if class == "SurfaceAppearance" {
+            if let Some(id) = ["ColorMap", "ColorMapContent"]
+                .iter()
+                .find_map(|property| read_asset_id(instance, property))
+            {
+                texture_ids.insert(id.clone());
+                if objects[index].texture_asset_id.is_none() {
+                    objects[index].texture_asset_id = Some(id);
+                }
+            }
+        } else if let Some(id) = ["Texture", "TextureContent"]
+            .iter()
+            .find_map(|property| read_asset_id(instance, property))
+        {
             texture_ids.insert(id.clone());
-            objects[index].texture_asset_id = Some(id);
+            objects[index].face_textures.push(GameTexture {
+                asset_id: id,
+                face: read_int(instance, "Face", 1),
+                tiled: class == "Texture",
+            });
         }
     }
 
     if objects.is_empty() && gui.is_empty() {
-        return Err("No supported BasePart or GUI instances were found in this file.".to_string());
+        return Err("No supported BasePart or ScreenGui/GuiObject instances were found in this file.".to_string());
     }
 
     if unsupported_mesh_count > 0 {
-        warnings.push(format!("{unsupported_mesh_count} MeshPart/Union/Wedge-like instances are currently exported as block proxies."));
+        warnings.push(format!("{unsupported_mesh_count} MeshPart/Union/Wedge-like instances are still exported as block proxies; original mesh geometry and UVs are not yet imported."));
     }
-    if !script_names.is_empty() {
-        warnings.push(format!("{} Roblox scripts were found but are not executed in this runtime yet. Roblox services/events need a compatibility layer.", script_names.len()));
+    if unsupported_gui_count > 0 {
+        warnings.push(format!("{unsupported_gui_count} UI layout/styling objects (UIListLayout, UICorner, UIStroke, UIGradient, UIScale, etc.) are not yet reproduced exactly."));
     }
-    if !gui.is_empty() {
-        warnings.push("GUI elements are converted to a basic overlay. Exact Roblox UDim2 layout, fonts, images, input behavior and ScreenGui hierarchy are not fully reproduced yet.".to_string());
+    if !scripts.is_empty() {
+        warnings.push(format!("{} Luau scripts were embedded. Only the documented RealEngine runtime API is currently provided; Roblox game services and events are not fully emulated.", scripts.len()));
     }
 
     let mut package = GamePackage {
-        format_version: 1,
+        format_version: 2,
         title: path.file_stem().and_then(|s| s.to_str()).unwrap_or("RobloxGame").to_string(),
         objects,
         gui,
-        script_names,
+        scripts,
         embedded_textures: HashMap::new(),
         warnings,
     };
 
     if !texture_ids.is_empty() {
-        println!("Found {} unique texture asset IDs. Downloading them sequentially with 429 backoff...", texture_ids.len());
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(12))
-            .timeout(Duration::from_secs(35))
-            .user_agent("RealEngineCompiler/0.1 (+offline game build)")
-            .build()
-            .map_err(|e| format!("Cannot create HTTP client: {e}"))?;
-        let cache_dir = texture_cache_dir();
-        fs::create_dir_all(&cache_dir).map_err(|e| format!("Cannot create texture cache: {e}"))?;
+        if let Some(api_key) = api_key.filter(|key| !key.trim().is_empty()) {
+            println!("Found {} unique texture/image assets. Downloading sequentially through authenticated Roblox Open Cloud Asset Delivery...", texture_ids.len());
+            let client = reqwest::blocking::Client::builder()
+                .connect_timeout(Duration::from_secs(12))
+                .timeout(Duration::from_secs(45))
+                .user_agent("RealEngineCompiler/0.2")
+                .build()
+                .map_err(|e| format!("Cannot create HTTP client: {e}"))?;
+            let cache_dir = texture_cache_dir();
+            fs::create_dir_all(&cache_dir).map_err(|e| format!("Cannot create texture cache: {e}"))?;
 
-        let mut ids: Vec<_> = texture_ids.into_iter().collect();
-        ids.sort();
-        for (index, id) in ids.iter().enumerate() {
-            println!("Texture {}/{}: {}", index + 1, ids.len(), id);
-            match download_texture(&client, id, &cache_dir) {
-                Ok(bytes) => {
-                    package.embedded_textures.insert(id.clone(), BASE64.encode(bytes));
+            let mut ids: Vec<_> = texture_ids.into_iter().collect();
+            ids.sort();
+            for (index, id) in ids.iter().enumerate() {
+                println!("Texture {}/{}: {}", index + 1, ids.len(), id);
+                match download_texture(&client, id, &cache_dir, api_key) {
+                    Ok(bytes) => {
+                        package.embedded_textures.insert(id.clone(), BASE64.encode(bytes));
+                    }
+                    Err(error) => {
+                        package.warnings.push(format!("Texture {id} could not be embedded: {error}"));
+                    }
                 }
-                Err(error) => {
-                    package.warnings.push(format!("Texture {id} could not be embedded: {error}"));
+                if index + 1 < ids.len() {
+                    thread::sleep(Duration::from_millis(650));
                 }
             }
-            if index + 1 < ids.len() {
-                thread::sleep(Duration::from_millis(900));
-            }
+        } else {
+            package.warnings.push(format!(
+                "{} textures/images were found, but Roblox now requires authenticated Asset Delivery for many assets. Set RE_ASSET_API_KEY to an Open Cloud key with legacy-asset:manage and access to those assets before building.",
+                texture_ids.len()
+            ));
         }
     }
 
