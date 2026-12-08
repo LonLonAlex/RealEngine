@@ -27,6 +27,6 @@ rfd = "0.15.4"
 rbx_dom_weak = "4.2.0"
 rbx_xml = "3.0.1"
 rbx_binary = "3.0.1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json", "gzip"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga", "webp"] }
 base64 = "0.22"
