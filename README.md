@@ -2,29 +2,29 @@
 
 **RealEngine** — самостоятельный 3D-редактор и игровой движок на Rust с интерфейсом, вдохновлённым Roblox Studio.
 
-## RealEngine Studio 0.2.0
+## RealEngine Studio 0.3.0
 
 - 3D-сцена с сеткой, освещением и выделением объектов.
 - Выбор деталей непосредственно щелчком в окне сцены или через Explorer.
 - Инструменты Select, Move, Rotate и Scale; горячие клавиши 1–4.
-- Перетаскивание выбранной детали мышью, привязка перемещения к сетке.
 - Камера: ПКМ + мышь — orbit, средняя кнопка — панорама, колесо — плавный zoom, WASD/QE — полёт, Shift — ускорение, F — фокус на выбранном объекте.
 - Inspector: имя, Position, Orientation, Size, цвет и Anchored.
 - Создание блоков, сфер, цилиндров и простого составного Player-рига.
-- Режим Play с базовой гравитацией и процедурным циклом движения рук и ног персонажа.
-- Script Editor с исполнением скриптов на **Luau**.
-- API скриптов: `spawn_block(x, y, z)`, `set_object_position(id, x, y, z)`, `set_object_color(id, r, g, b)`, `set_anchored(id, value)` и `print(...)`.
-- Сохранение и открытие `.realproj`, включая геометрию, риг-подсказки и исходники скриптов.
+- Режим Play с базовой гравитацией и процедурной анимацией конечностей персонажа.
+- Script Editor со встроенным Luau-рантаймом и небольшим API объектов.
+- Сохранение и открытие `.realproj`, включая геометрию и исходники скриптов.
 
-## Пример Luau
+## Импорт из Roblox Studio
 
-```lua
-print("Hello from RealEngine!")
-spawn_block(0, 3, 0)
-set_object_color(1, 0.2, 0.8, 1)
-```
+В Roblox Studio выбери **File → Save to File** (или **Download a Copy**) и сохрани place как `.rbxlx` или `.rbxl`. В RealEngine нажми **Импорт Roblox Place (.rbxl/.rbxlx)** и выбери этот файл.
 
-ID объекта отображается внизу панели Properties. Скриптовый API пока небольшой и будет расширяться.
+Также можно импортировать модели `.rbxm` и `.rbxmx`.
+
+Текущая версия переносит стандартные BasePart-подобные объекты, их Position/CFrame, Size, Color и Anchored. `Part` поддерживает Block, Ball и Cylinder. Исходники `Script`, `LocalScript` и `ModuleScript` копируются в Script Editor как Luau-документы.
+
+Ограничения импорта: MeshPart и UnionOperation пока показываются как блоки-прокси без исходной геометрии; Terrain, текстуры, эффекты, UI, constraints, joints, модели/папки и полная иерархия пока не воспроизводятся один-в-один. Roblox API (`game`, `workspace`, Services, RemoteEvents и т. п.) не является совместимым API RealEngine, поэтому перенесённые скрипты нужно адаптировать.
+
+После импорта сохрани сцену как `.realproj`. **Текущий workflow собирает редактор RealEngine.exe; отдельная упаковка импортированной игры в самостоятельный Game.exe — следующий этап и пока не реализована.**
 
 ## Сборка
 
@@ -48,6 +48,7 @@ Windows executable: `target/release/RealEngine.exe`.
 - Bevy 0.15
 - bevy_egui
 - Luau via mlua
+- rbx-dom (`rbx_binary`, `rbx_xml`) for Roblox place parsing
 - Serde / JSON
 
-RealEngine — самостоятельный движок. Он не загружает Roblox-проекты и пока не реализует полный API Roblox Studio, импорт внешних моделей и скелетную анимацию.
+RealEngine — самостоятельный движок, а не форк Roblox Studio.
