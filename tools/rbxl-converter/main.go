@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -139,15 +140,28 @@ func run(args []string) error {
 		return fmt.Errorf("copy local Assets folder: %w", err)
 	}
 
-	apiKey := strings.TrimSpace(os.Getenv("RBX2EXE_ROBLOX_API_KEY"))
-	if apiKey == "" {
-		fmt.Fprintln(os.Stderr,
-			"RBX2EXE_ROBLOX_API_KEY is not set: local Assets were copied; cloud asset IDs remain unchanged.")
-	} else {
-		downloaded, failed := collectAndDownloadAssets(root, assetsDir, apiKey)
+	credential := strings.TrimSpace(os.Getenv("RBX2EXE_ROBLOX_API_KEY"))
+	useOAuth := false
+	if credential == "" {
+		token, authErr := getOAuthAccessToken()
+		if authErr == nil {
+			credential = token
+			useOAuth = true
+		} else {
+			fmt.Fprintf(os.Stderr,
+				"No Roblox cloud authorization: %v. Local Assets were copied; cloud asset IDs remain unchanged.\n",
+				authErr)
+		}
+	}
+	if credential != "" {
+		downloaded, failed := collectAndDownloadAssets(root, assetsDir, credential, useOAuth)
+		method := "API key"
+		if useOAuth {
+			method = "Roblox OAuth"
+		}
 		fmt.Fprintf(os.Stderr,
-			"Asset cache: %d downloaded, %d unavailable or not authorized.\n",
-			downloaded, failed)
+			"Asset cache (%s): %d downloaded, %d unavailable or not authorized.\n",
+			method, downloaded, failed)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
@@ -369,7 +383,7 @@ func copyDirectory(source, destination string) error {
 	})
 }
 
-func collectAndDownloadAssets(root *rbxfile.Root, assetsDir, apiKey string) (downloaded, failed int) {
+func collectAndDownloadAssets(root *rbxfile.Root, assetsDir, credential string, useOAuth bool) (downloaded, failed int) {
 	client := &http.Client{Timeout: 45 * time.Second}
 	cache := make(map[string]string)
 	seen := make(map[string]bool)
@@ -398,7 +412,7 @@ func collectAndDownloadAssets(root *rbxfile.Root, assetsDir, apiKey string) (dow
 			relativePath, ok := cache[assetID]
 			if !ok {
 				var err error
-				relativePath, err = downloadAsset(client, apiKey, assetID, assetsDir)
+				relativePath, err = downloadAsset(client, credential, useOAuth, assetID, assetsDir)
 				if err != nil {
 					failed++
 					fmt.Fprintf(os.Stderr, "Asset %s not cached: %v\n", assetID, err)
@@ -459,7 +473,35 @@ func extractAssetID(value string) string {
 	return match[1]
 }
 
-func downloadAsset(client *http.Client, apiKey, assetID, assetsDir string) (string, error) {
+
+func getOAuthAccessToken() (string, error) {
+	executable, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("cannot locate the Roblox OAuth helper: %w", err)
+	}
+	helper := filepath.Join(filepath.Dir(executable), "RBX2EXEAuth.exe")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, helper, "--token")
+	output, err := command.Output()
+	if err != nil {
+		detail := ""
+		if exitError, ok := err.(*exec.ExitError); ok {
+			detail = strings.TrimSpace(string(exitError.Stderr))
+		}
+		if detail != "" {
+			return "", fmt.Errorf("Roblox login is missing or expired: %s", detail)
+		}
+		return "", fmt.Errorf("Roblox login is missing or expired: %w", err)
+	}
+	token := strings.TrimSpace(string(output))
+	if token == "" {
+		return "", fmt.Errorf("Roblox OAuth helper returned an empty access token")
+	}
+	return token, nil
+}
+
+func downloadAsset(client *http.Client, credential string, useOAuth bool, assetID, assetsDir string) (string, error) {
 	assetFolder := filepath.Join(assetsDir, "RobloxAssets")
 	if err := os.MkdirAll(assetFolder, 0o755); err != nil {
 		return "", err
@@ -473,7 +515,11 @@ func downloadAsset(client *http.Client, apiKey, assetID, assetsDir string) (stri
 	if err != nil {
 		return "", err
 	}
-	request.Header.Set("x-api-key", apiKey)
+	if useOAuth {
+		request.Header.Set("Authorization", "Bearer "+credential)
+	} else {
+		request.Header.Set("x-api-key", credential)
+	}
 	request.Header.Set("Accept", "application/json")
 
 	response, err := client.Do(request)
