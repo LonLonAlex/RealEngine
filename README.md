@@ -20,7 +20,7 @@ RealEngine — самостоятельный 3D-редактор и runtime д�
 3. Запусти `BuildGame.bat`.
 4. Выбери Roblox place/model: `.rbxl`, `.rbxlx`, `.rbxm` или `.rbxmx`.
 5. При желании введи Roblox username — компилятор попробует встроить 3D-аватар с аксессуарами.
-6. Для текстур и аватара введи Roblox Open Cloud API key в скрытое поле. Для ассетов нужен `legacy-asset:manage`, а для 3D-аватара также `Thumbnails: Read`. Ключ не записывается в проект и не встраивается в итоговый EXE.
+6. Для текстур и аватара введи Roblox Open Cloud API key в скрытое поле. Для ассетов нужен `legacy-asset:manage`, а для 3D-аватара также `thumbnail:read` (Thumbnails → Read). Ключ не записывается в проект и не встраивается в итоговый EXE.
 7. Выбери имя/путь итогового `Game.exe` и дождись завершения сборки.
 
 Можно использовать и бинарный `.rbxl` — конвертация в огромный XML-файл `.rbxlx` не требуется.
@@ -31,7 +31,7 @@ Roblox ограничил неавторизованное скачивание 
 
 `https://apis.roblox.com/asset-delivery-api/v1/assetId/{assetId}`
 
-Создай API key в [Roblox Creator Hub](https://create.roblox.com/dashboard/credentials), включи scope **legacy-asset:manage** и добавь доступ к тем ассетам, которые нужно скачать. Для получения 3D-аватара этим же ключом дополнительно включи **Thumbnails: Read**. Ключ вводится в PowerShell как скрытый ввод; он передаётся компилятору через временную переменную окружения и удаляется после сборки. Официальное описание endpoint и требований: [Roblox Assets API](https://create.roblox.com/docs/cloud/reference/features/assets) и [Assets usage guide](https://create.roblox.com/docs/cloud/guides/usage-assets).
+Создай API key в [Roblox Creator Hub](https://create.roblox.com/dashboard/credentials), включи scope **legacy-asset:manage** и добавь доступ к тем ассетам, которые нужно скачать. Для получения 3D-аватара этим же ключом дополнительно включи **`thumbnail:read` (Thumbnails → Read)**. Ключ вводится в PowerShell как скрытый ввод; он передаётся компилятору через временную переменную окружения и удаляется после сборки. Официальное описание endpoint и требований: [Roblox Assets API](https://create.roblox.com/docs/cloud/reference/features/assets) и [Assets usage guide](https://create.roblox.com/docs/cloud/guides/usage-assets).
 
 Компилятор скачивает ассеты по одному, уважает `Retry-After`, делает повторные попытки после HTTP 429 и прекращает пакет запросов при общей ошибке авторизации/лимита, чтобы не долбить Roblox десятками бесполезных запросов. Успешные изображения кэшируются в `%LOCALAPPDATA%\\RealEngine\\CompilerTextureCache` и встраиваются в `Game.exe`. Если API key пустой или не имеет доступа к ассету, игра всё равно собирается, но недоступная текстура не появится.
 
@@ -96,7 +96,7 @@ on_button_click("StartButton", [[
 - Колесо мыши — zoom.
 - F1 — настройки, ник игрока, zoom и Luau output.
 
-Если при сборке был задан username и API key с `Thumbnails: Read`, runtime использует встроенный Roblox Avatar 3D OBJ с доступными текстурами и аксессуарами; иначе появляется базовый R6-прототип. Стартовое окно позволяет выбрать отображаемое имя (по умолчанию используется username встроенного аватара). Avatar 3D отдаёт статическую геометрию, а не скелет с AnimationController, поэтому оригинальные Roblox-анимации не переносятся — для аватара применяется лёгкое процедурное движение.
+Если при сборке был задан username и API key с `thumbnail:read` (Thumbnails → Read), runtime использует встроенный Roblox Avatar 3D OBJ с доступными текстурами и аксессуарами; иначе появляется базовый R6-прототип. Стартовое окно позволяет выбрать отображаемое имя (по умолчанию используется username встроенного аватара). Avatar 3D отдаёт статическую геометрию, а не скелет с AnimationController, поэтому оригинальные Roblox-анимации не переносятся — для аватара применяется лёгкое процедурное движение.
 
 ## Редактор RealEngine Studio
 
