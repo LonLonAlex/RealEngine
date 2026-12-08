@@ -331,8 +331,7 @@ fn editor_ui(
     let ctx = contexts.ctx_mut();
     ctx.set_visuals(egui::Visuals::dark());
 
-    let rows: Vec<(Entity, String, ObjectKind)> = objects
-        .iter()
+    let rows: Vec<(Entity, String, ObjectKind)> = objects.iter_mut()
         .map(|(entity, _, name, object, _, _)| {
             (entity, name.as_str().to_string(), object.kind)
         })
@@ -614,8 +613,7 @@ fn editor_ui(
     }
 
     if save_project {
-        let saved_objects: Vec<SavedObject> = objects
-            .iter()
+        let saved_objects: Vec<SavedObject> = objects.iter_mut()
             .map(|(_, transform, name, object, _, _)| SavedObject {
                 id: object.id,
                 name: name.as_str().to_string(),
@@ -652,7 +650,7 @@ fn editor_ui(
             }) {
             Ok(project) => {
                 let old_entities: Vec<Entity> =
-                    objects.iter().map(|(entity, _, _, _, _, _)| entity).collect();
+                    objects.iter_mut().map(|(entity, _, _, _, _, _)| entity).collect();
                 for entity in old_entities {
                     commands.entity(entity).despawn();
                 }
