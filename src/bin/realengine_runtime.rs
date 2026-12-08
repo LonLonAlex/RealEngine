@@ -5,10 +5,12 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use bevy::{
     input::mouse::{MouseMotion, MouseWheel},
     prelude::*,
-    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+    render::mesh::Indices,
+    render::render_asset::RenderAssetUsages,
+    render::render_resource::{Extent3d, PrimitiveTopology, TextureDimension, TextureFormat},
 };
 use bevy_egui::{egui, EguiContexts, EguiPlugin};
-use game_format::{GamePackage, GeometryKind};
+use game_format::{GameAvatar, GamePackage, GeometryKind};
 use mlua::{Lua, MultiValue, Value};
 use std::{
     collections::HashMap,
@@ -21,6 +23,9 @@ const GAME_FOOTER: &[u8; 8] = b"REXGAME1";
 
 #[derive(Component)]
 struct RuntimePlayer;
+
+#[derive(Component)]
+struct RuntimeAvatarVisual;
 
 #[derive(Component, Clone, Copy)]
 struct RuntimeLimb {
