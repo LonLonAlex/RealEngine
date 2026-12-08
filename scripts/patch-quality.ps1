@@ -575,6 +575,16 @@ void EditorApp::RefreshRobloxAccount() {
             }
         }
     }
+
+    // A profile JSON may have been left by an older build that did not persist
+    // an OAuth session. Never treat a profile-only cache as authenticated.
+    if (robloxAuthState_ == "connected" &&
+        GetFileAttributesA(RobloxAuthFile("roblox-session.bin").c_str()) ==
+            INVALID_FILE_ATTRIBUTES) {
+        robloxAuthState_ = "signed_out";
+        robloxAuthMessage_ =
+            "Roblox authorization is missing or expired. Sign in again.";
+    }
 }
 
 void EditorApp::StartRobloxLogin() {
