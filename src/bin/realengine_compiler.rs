@@ -427,7 +427,7 @@ fn build_package(path: &Path, api_key: Option<&str>) -> Result<GamePackage, Stri
         warnings.push(format!("{unsupported_mesh_count} MeshPart/Union/Wedge-like instances are still exported as block proxies; original mesh geometry and UVs are not yet imported."));
     }
     if unsupported_gui_count > 0 {
-        warnings.push(format!("{unsupported_gui_count} UI layout/styling objects (UIListLayout, UICorner, UIStroke, UIGradient, UIScale, etc.) are not yet reproduced exactly."));
+        warnings.push(format!("{unsupported_gui_count} UIGridLayout, UIGradient, UIScale or constraint objects are not yet reproduced exactly."));
     }
     if !scripts.is_empty() {
         warnings.push(format!("{} Luau scripts were embedded. Only the documented RealEngine runtime API is currently provided; Roblox game services and events are not fully emulated.", scripts.len()));
