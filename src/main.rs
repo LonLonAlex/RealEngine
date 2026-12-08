@@ -5,13 +5,20 @@ use bevy::{
     window::PrimaryWindow,
 };
 use bevy_egui::{egui, EguiContexts, EguiPlugin};
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use mlua::{Lua, MultiValue, Value};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::File,
-    io::BufReader,
+    collections::{HashMap, HashSet, VecDeque},
+    fs::{self, File},
+    io::{BufReader, Read},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        mpsc::{self, Receiver},
+        Arc, Mutex,
+    },
+    thread,
+    time::Duration,
 };
 use rbx_dom_weak::{types::Variant, ustr, WeakDom};
 
@@ -26,6 +33,7 @@ fn main() {
         .init_resource::<OrbitCamera>()
         .init_resource::<DragState>()
         .init_resource::<ScriptWorkspace>()
+        .init_resource::<TextureImportState>()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "RealEngine Studio".to_string(),
@@ -43,6 +51,7 @@ fn main() {
                 camera_controls,
                 viewport_interaction,
                 editor_ui,
+                apply_texture_downloads,
                 simulate_scene,
                 draw_selection,
             )
@@ -51,7 +60,7 @@ fn main() {
         .run();
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 enum ObjectKind {
     Block,
     Sphere,
@@ -239,6 +248,11 @@ struct ImportedPlace {
     ignored_instances: usize,
 }
 
+struct ImportedFaceTexture {
+    asset_id: String,
+    face: u32,
+}
+
 struct ImportedPart {
     name: String,
     kind: ObjectKind,
@@ -247,6 +261,28 @@ struct ImportedPart {
     scale: Vec3,
     color: [f32; 4],
     anchored: bool,
+    texture_id: Option<String>,
+    face_textures: Vec<ImportedFaceTexture>,
+}
+
+#[derive(Resource, Default)]
+struct TextureImportState {
+    receiver: Option<Mutex<Receiver<TextureDownloadResult>>>,
+    material_bindings: HashMap<String, Vec<Handle<StandardMaterial>>>,
+    expected: usize,
+    loaded: usize,
+    failed: usize,
+}
+
+struct TextureDownloadResult {
+    asset_id: String,
+    decoded: Result<DecodedTexture, String>,
+}
+
+struct DecodedTexture {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
 }
 
 fn read_vector3(instance: &rbx_dom_weak::Instance, property: &str) -> Option<Vec3> {
@@ -266,6 +302,306 @@ fn read_color(instance: &rbx_dom_weak::Instance) -> [f32; 4] {
             1.0,
         ],
         _ => [0.64, 0.64, 0.68, 1.0],
+    }
+}
+
+
+fn normalise_roblox_asset_id(content: &str) -> Option<String> {
+    let value = content.trim();
+    let candidate = if let Some(rest) = value.strip_prefix("rbxassetid://") {
+        rest
+    } else if let Some((_, rest)) = value.split_once("id=") {
+        rest
+    } else if let Some((_, rest)) = value.rsplit_once('/') {
+        rest
+    } else {
+        value
+    };
+
+    let digits: String = candidate
+        .trim_start_matches('/')
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .collect();
+
+    if digits.is_empty() || digits.parse::<u64>().unwrap_or(0) == 0 {
+        None
+    } else {
+        Some(digits)
+    }
+}
+
+fn read_asset_id(instance: &rbx_dom_weak::Instance, property: &str) -> Option<String> {
+    let content = match instance.properties.get(&ustr(property)) {
+        Some(Variant::ContentId(value)) => value.as_str().to_string(),
+        Some(Variant::Content(value)) => value.as_uri()?.to_string(),
+        Some(Variant::String(value)) => value.clone(),
+        _ => return None,
+    };
+    normalise_roblox_asset_id(&content)
+}
+
+fn read_face_index(instance: &rbx_dom_weak::Instance) -> u32 {
+    match instance.properties.get(&ustr("Face")) {
+        Some(Variant::EnumItem(value)) => value.value,
+        Some(Variant::Enum(value)) => value.to_u32(),
+        Some(Variant::Int32(value)) => (*value).max(0) as u32,
+        _ => 0, // NormalId.Top
+    }
+}
+
+fn roblox_texture_cache_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+
+    base.join("RealEngine")
+        .join("Cache")
+        .join("RobloxTextures")
+}
+
+const MAX_ROBLOX_ASSET_BYTES: usize = 24 * 1024 * 1024;
+
+fn fetch_roblox_asset_bytes(
+    client: &reqwest::blocking::Client,
+    asset_id: &str,
+    cache_dir: &Path,
+) -> Result<Vec<u8>, String> {
+    let cache_file = cache_dir.join(format!("{asset_id}.asset"));
+    if let Ok(bytes) = fs::read(&cache_file) {
+        if !bytes.is_empty()
+            && bytes.len() <= MAX_ROBLOX_ASSET_BYTES
+            && image::load_from_memory(&bytes).is_ok()
+        {
+            return Ok(bytes);
+        }
+    }
+
+    fs::create_dir_all(cache_dir)
+        .map_err(|error| format!("Не удалось создать кэш текстур: {error}"))?;
+
+    // Only numeric Roblox IDs from the place file are requested. Arbitrary URLs
+    // stored in a place are never fetched.
+    let endpoints = [
+        format!("https://assetdelivery.roblox.com/v1/assetId/{asset_id}"),
+        format!("https://assetdelivery.roblox.com/v1/asset/?id={asset_id}"),
+    ];
+    let mut last_error = String::from("Roblox не вернул изображение");
+
+    for url in endpoints {
+        let response = match client.get(&url).send() {
+            Ok(response) => response,
+            Err(error) => {
+                last_error = format!("Ошибка соединения: {error}");
+                continue;
+            }
+        };
+
+        if !response.status().is_success() {
+            last_error = format!("Roblox вернул HTTP {}", response.status());
+            continue;
+        }
+
+        let mut limited = response.take(MAX_ROBLOX_ASSET_BYTES as u64 + 1);
+        let mut bytes = Vec::new();
+        if let Err(error) = limited.read_to_end(&mut bytes) {
+            last_error = format!("Ошибка чтения текстуры: {error}");
+            continue;
+        }
+        if bytes.len() > MAX_ROBLOX_ASSET_BYTES {
+            last_error = String::from("Текстура больше лимита 24 МБ");
+            continue;
+        }
+        if image::load_from_memory(&bytes).is_err() {
+            last_error = String::from("Asset ID не вернул поддерживаемое изображение");
+            continue;
+        }
+
+        let _ = fs::write(&cache_file, &bytes);
+        return Ok(bytes);
+    }
+
+    Err(last_error)
+}
+
+fn start_texture_downloads(asset_ids: Vec<String>) -> Receiver<TextureDownloadResult> {
+    let (sender, receiver) = mpsc::channel::<TextureDownloadResult>();
+    let queue = Arc::new(Mutex::new(VecDeque::from(asset_ids)));
+    let cache_dir = roblox_texture_cache_dir();
+    let worker_count = queue
+        .lock()
+        .map(|items| items.len().min(4))
+        .unwrap_or(0);
+
+    for _ in 0..worker_count {
+        let sender = sender.clone();
+        let queue = Arc::clone(&queue);
+        let cache_dir = cache_dir.clone();
+
+        thread::spawn(move || {
+            let client = reqwest::blocking::Client::builder()
+                .connect_timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(25))
+                .user_agent("RealEngine Studio Roblox texture importer")
+                .build();
+
+            let client = match client {
+                Ok(client) => client,
+                Err(error) => {
+                    if let Ok(mut items) = queue.lock() {
+                        while let Some(asset_id) = items.pop_front() {
+                            let _ = sender.send(TextureDownloadResult {
+                                asset_id,
+                                decoded: Err(format!("Не удалось создать HTTP-клиент: {error}")),
+                            });
+                        }
+                    }
+                    return;
+                }
+            };
+
+            loop {
+                let next_id = match queue.lock() {
+                    Ok(mut items) => items.pop_front(),
+                    Err(_) => None,
+                };
+                let Some(asset_id) = next_id else {
+                    break;
+                };
+
+                let decoded = fetch_roblox_asset_bytes(&client, &asset_id, &cache_dir)
+                    .and_then(|bytes| {
+                        let decoded = image::load_from_memory(&bytes)
+                            .map_err(|error| format!("Не удалось декодировать изображение: {error}"))?;
+                        // Keep the original in disk cache, but limit preview GPU memory.
+                        let rgba = decoded.thumbnail(2048, 2048).to_rgba8();
+                        Ok(DecodedTexture {
+                            width: rgba.width(),
+                            height: rgba.height(),
+                            rgba: rgba.into_raw(),
+                        })
+                    });
+
+                if sender
+                    .send(TextureDownloadResult { asset_id, decoded })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    drop(sender);
+    receiver
+}
+
+fn register_texture_binding(
+    state: &mut TextureImportState,
+    asset_id: &str,
+    material: &Handle<StandardMaterial>,
+) {
+    let handles = state.material_bindings.entry(asset_id.to_string()).or_default();
+    if !handles.contains(material) {
+        handles.push(material.clone());
+    }
+}
+
+fn decal_face_transform(face: u32) -> Transform {
+    let (translation, rotation) = match face {
+        1 => (
+            Vec3::new(0.0, -1.006, 0.0),
+            Quat::from_rotation_x(std::f32::consts::PI),
+        ), // Bottom
+        2 => (
+            Vec3::new(0.0, 0.0, 1.006),
+            Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+        ), // Back
+        3 => (
+            Vec3::new(0.0, 0.0, -1.006),
+            Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+        ), // Front
+        4 => (
+            Vec3::new(1.006, 0.0, 0.0),
+            Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2),
+        ), // Right
+        5 => (
+            Vec3::new(-1.006, 0.0, 0.0),
+            Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+        ), // Left
+        _ => (Vec3::new(0.0, 1.006, 0.0), Quat::IDENTITY), // Top
+    };
+
+    Transform {
+        translation,
+        rotation,
+        scale: Vec3::splat(1.002),
+    }
+}
+
+fn apply_texture_downloads(
+    mut importer: ResMut<TextureImportState>,
+    mut images: ResMut<Assets<Image>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut state: ResMut<EditorState>,
+) {
+    let mut completed = Vec::with_capacity(8);
+    if let Some(receiver) = importer.receiver.as_ref() {
+        if let Ok(receiver) = receiver.lock() {
+            for _ in 0..8 {
+                match receiver.try_recv() {
+                    Ok(result) => completed.push(result),
+                    Err(mpsc::TryRecvError::Empty)
+                    | Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        }
+    }
+
+    let had_updates = !completed.is_empty();
+    for result in completed {
+        match result.decoded {
+            Ok(decoded) => {
+                let texture = images.add(Image::new(
+                    Extent3d {
+                        width: decoded.width,
+                        height: decoded.height,
+                        depth_or_array_layers: 1,
+                    },
+                    TextureDimension::D2,
+                    decoded.rgba,
+                    TextureFormat::Rgba8UnormSrgb,
+                    default(),
+                ));
+
+                if let Some(handles) = importer.material_bindings.get(&result.asset_id) {
+                    for handle in handles {
+                        if let Some(material) = materials.get_mut(handle) {
+                            material.base_color_texture = Some(texture.clone());
+                        }
+                    }
+                }
+                importer.loaded += 1;
+            }
+            Err(_) => importer.failed += 1,
+        }
+    }
+
+    if importer.expected > 0 && importer.loaded + importer.failed >= importer.expected {
+        importer.receiver = None;
+        state.status = format!(
+            "Текстуры Roblox: загружено {}, недоступно {} (из {}).",
+            importer.loaded, importer.failed, importer.expected
+        );
+    } else if importer.expected > 0 && had_updates {
+        state.status = format!(
+            "Загрузка текстур Roblox: {} / {}",
+            importer.loaded + importer.failed,
+            importer.expected
+        );
     }
 }
 
@@ -361,7 +697,10 @@ fn import_roblox_place(path: &Path) -> Result<ImportedPlace, String> {
     };
 
     let mut imported = ImportedPlace::default();
+    let mut part_indices = HashMap::<rbx_dom_weak::types::Ref, usize>::new();
 
+    // Pass 1: parse BaseParts and scripts. The referent map lets the second pass
+    // attach Roblox texture/decal instances to the correct part.
     for instance in dom.descendants() {
         let class = instance.class.as_str();
 
@@ -382,6 +721,12 @@ fn import_roblox_place(path: &Path) -> Result<ImportedPlace, String> {
                 imported.mesh_proxies += 1;
             }
 
+            let texture_id = ["TextureID", "TextureId"]
+                .iter()
+                .find_map(|property| read_asset_id(instance, property));
+            let index = imported.parts.len();
+            part_indices.insert(instance.referent(), index);
+
             imported.parts.push(ImportedPart {
                 name: if instance.name.is_empty() {
                     class.to_string()
@@ -394,6 +739,8 @@ fn import_roblox_place(path: &Path) -> Result<ImportedPlace, String> {
                 scale: (size * 0.5).max(Vec3::splat(0.025)),
                 color: read_color(instance),
                 anchored,
+                texture_id,
+                face_textures: Vec::new(),
             });
             continue;
         }
@@ -430,10 +777,40 @@ fn import_roblox_place(path: &Path) -> Result<ImportedPlace, String> {
                 | "SoundService"
                 | "Teams"
                 | "Camera"
+                | "Decal"
+                | "Texture"
+                | "SurfaceAppearance"
         ) {
-            // Count unsupported visual, physics, UI, terrain and service instances
-            // so the user can see how much of the original place was not converted.
             imported.ignored_instances += 1;
+        }
+    }
+
+    // Pass 2: resolve the numeric image IDs of face textures and SurfaceAppearance.
+    for instance in dom.descendants() {
+        let class = instance.class.as_str();
+        let Some(parent_index) = part_indices.get(&instance.parent()).copied() else {
+            continue;
+        };
+
+        if matches!(class, "Decal" | "Texture") {
+            if let Some(asset_id) = ["Texture", "TextureContent"]
+                .iter()
+                .find_map(|property| read_asset_id(instance, property))
+            {
+                imported.parts[parent_index]
+                    .face_textures
+                    .push(ImportedFaceTexture {
+                        asset_id,
+                        face: read_face_index(instance),
+                    });
+            }
+        } else if class == "SurfaceAppearance" {
+            if let Some(asset_id) = ["ColorMap", "ColorMapContent"]
+                .iter()
+                .find_map(|property| read_asset_id(instance, property))
+            {
+                imported.parts[parent_index].texture_id = Some(asset_id);
+            }
         }
     }
 
@@ -462,7 +839,8 @@ fn setup_scene(
     commands.spawn((
         DirectionalLight {
             illuminance: 15_000.0,
-            shadows_enabled: true,
+            // Shadow maps are costly in huge imported Roblox scenes.
+            shadows_enabled: false,
             ..default()
         },
         Transform::from_xyz(8.0, 18.0, 9.0).looking_at(Vec3::ZERO, Vec3::Y),
@@ -966,6 +1344,7 @@ fn editor_ui(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut orbit: ResMut<OrbitCamera>,
+    mut texture_import: ResMut<TextureImportState>,
 ) {
     let ctx = contexts.ctx_mut();
     let mut visuals = egui::Visuals::dark();
@@ -1078,13 +1457,16 @@ fn editor_ui(
             ui.separator();
             ui.label(egui::RichText::new("WORKSPACE").small().strong().color(egui::Color32::from_rgb(110, 170, 220)));
 
-            for (entity, name, kind) in &rows {
-                let selected = state.selected == Some(*entity);
-                let label = format!("▣  {}  {}", kind.label(), name);
-                if ui.selectable_label(selected, label).clicked() {
-                    state.selected = Some(*entity);
+            egui::ScrollArea::vertical().show_rows(ui, 20.0, rows.len(), |ui, visible_rows| {
+                for index in visible_rows {
+                    let (entity, name, kind) = &rows[index];
+                    let selected = state.selected == Some(*entity);
+                    let label = format!("▣  {}  {}", kind.label(), name);
+                    if ui.selectable_label(selected, label).clicked() {
+                        state.selected = Some(*entity);
+                    }
                 }
-            }
+            });
 
             ui.add_space(10.0);
             ui.separator();
@@ -1312,7 +1694,7 @@ fn editor_ui(
                 ui.separator();
                 ui.label(format!("Объектов: {}", rows.len()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label("RealEngine Studio 0.3.0");
+                    ui.label("RealEngine Studio 0.4.0");
                 });
             });
         });
@@ -1468,7 +1850,7 @@ fn editor_ui(
                 let old_entities: Vec<Entity> =
                     objects.iter_mut().map(|(entity, _, _, _, _, _, _)| entity).collect();
                 for entity in old_entities {
-                    commands.entity(entity).despawn();
+                    commands.entity(entity).despawn_recursive();
                 }
 
                 state.selected = None;
@@ -1476,14 +1858,58 @@ fn editor_ui(
 
                 let imported_count = imported.parts.len();
                 let mut focus_sum = Vec3::ZERO;
+                let mut mesh_cache = HashMap::<ObjectKind, Handle<Mesh>>::new();
+                let mut material_cache =
+                    HashMap::<([u8; 4], Option<String>), Handle<StandardMaterial>>::new();
+                let mut decal_material_cache =
+                    HashMap::<String, Handle<StandardMaterial>>::new();
+                let decal_mesh = meshes.add(Plane3d::default().mesh().size(2.0, 2.0));
+
+                let texture_ids: HashSet<String> = imported
+                    .parts
+                    .iter()
+                    .flat_map(|part| {
+                        part.texture_id
+                            .iter()
+                            .cloned()
+                            .chain(part.face_textures.iter().map(|texture| texture.asset_id.clone()))
+                    })
+                    .collect();
+
+                texture_import.material_bindings.clear();
+                texture_import.expected = texture_ids.len();
+                texture_import.loaded = 0;
+                texture_import.failed = 0;
+
                 for part in imported.parts {
                     focus_sum += part.position;
                     let id = state.next_id;
                     state.next_id += 1;
+
+                    let mesh = mesh_cache
+                        .entry(part.kind)
+                        .or_insert_with(|| mesh_for_kind(part.kind, &mut meshes))
+                        .clone();
+
+                    let color_key = part.color.map(|channel| {
+                        (channel.clamp(0.0, 1.0) * 255.0).round() as u8
+                    });
+                    let material_key = (color_key, part.texture_id.clone());
+                    let material = if let Some(existing) = material_cache.get(&material_key) {
+                        existing.clone()
+                    } else {
+                        let created = materials.add(material_for_color(part.color));
+                        if let Some(asset_id) = part.texture_id.as_deref() {
+                            register_texture_binding(&mut texture_import, asset_id, &created);
+                        }
+                        material_cache.insert(material_key, created.clone());
+                        created
+                    };
+
                     let entity = commands
                         .spawn((
-                            Mesh3d(mesh_for_kind(part.kind, &mut meshes)),
-                            MeshMaterial3d(materials.add(material_for_color(part.color))),
+                            Mesh3d(mesh),
+                            MeshMaterial3d(material),
                             Transform {
                                 translation: part.position,
                                 rotation: part.rotation,
@@ -1499,9 +1925,59 @@ fn editor_ui(
                             },
                         ))
                         .id();
+
                     if state.selected.is_none() {
                         state.selected = Some(entity);
                     }
+
+                    for face_texture in part.face_textures {
+                        let decal_material = if let Some(existing) =
+                            decal_material_cache.get(&face_texture.asset_id)
+                        {
+                            existing.clone()
+                        } else {
+                            let created = materials.add(StandardMaterial {
+                                base_color: Color::WHITE,
+                                alpha_mode: AlphaMode::Blend,
+                                unlit: true,
+                                perceptual_roughness: 1.0,
+                                ..default()
+                            });
+                            register_texture_binding(
+                                &mut texture_import,
+                                &face_texture.asset_id,
+                                &created,
+                            );
+                            decal_material_cache.insert(
+                                face_texture.asset_id.clone(),
+                                created.clone(),
+                            );
+                            created
+                        };
+
+                        let decal = commands
+                            .spawn((
+                                Mesh3d(decal_mesh.clone()),
+                                MeshMaterial3d(decal_material),
+                                decal_face_transform(face_texture.face),
+                                Name::new(format!("Roblox Texture {}", face_texture.asset_id)),
+                            ))
+                            .id();
+                        commands.entity(decal).set_parent(entity);
+                    }
+                }
+
+                if !texture_ids.is_empty() {
+                    texture_import.receiver = Some(Mutex::new(
+                        start_texture_downloads(texture_ids.iter().cloned().collect()),
+                    ));
+                    state.status = format!(
+                        "Импортировано {} деталей. Загружаю {} уникальных текстур Roblox...",
+                        imported_count,
+                        texture_ids.len()
+                    );
+                } else {
+                    texture_import.receiver = None;
                 }
 
                 if imported_count > 0 {
@@ -1531,9 +2007,16 @@ fn editor_ui(
                 state.project_name = project_stem.to_string();
                 state.project_path = format!("{project_stem}.realproj");
                 state.script_panel_open = script_count > 0;
-                state.status = format!(
-                    "Импортировано: {imported_count} деталей и {script_count} скриптов. Сохрани как .realproj."
-                );
+                if texture_ids.is_empty() {
+                    state.status = format!(
+                        "Импортировано: {imported_count} деталей и {script_count} скриптов. Сохрани как .realproj."
+                    );
+                } else {
+                    state.status = format!(
+                        "Импортировано: {imported_count} деталей и {script_count} скриптов. Загружаю {} текстур...",
+                        texture_ids.len()
+                    );
+                }
                 if imported.mesh_proxies > 0 || imported.ignored_instances > 0 {
                     state.status.push_str(" Некоторые Roblox-типы пока требуют конвертации.");
                 }
@@ -1674,6 +2157,10 @@ fn simulate_scene(
     state: Res<EditorState>,
     mut objects: Query<(&mut Transform, &mut EditorObject, Option<&CharacterLimb>)>,
 ) {
+    if !state.playing {
+        return;
+    }
+
     let elapsed = time.elapsed_secs();
     let dt = time.delta_secs().min(0.05);
 
@@ -1694,7 +2181,7 @@ fn simulate_scene(
             }
         }
 
-        if !state.playing || object.anchored {
+        if object.anchored {
             continue;
         }
 
