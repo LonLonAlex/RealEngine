@@ -3,7 +3,7 @@ mod game_format;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use bevy::prelude::{EulerRot, Mat3, Quat, Vec3};
-use game_format::{GameGuiElement, GameObject, GamePackage, GameScript, GameTexture, GeometryKind};
+use game_format::{GameAvatar, GameGuiElement, GameObject, GamePackage, GameScript, GameTexture, GeometryKind};
 use rbx_dom_weak::{types::{Ref, Variant}, ustr, WeakDom};
 use std::{
     collections::{HashMap, HashSet},
@@ -615,6 +615,165 @@ fn download_texture(
         return Ok(bytes);
     }
     Err(last_error)
+}
+
+
+fn roblox_cdn_url(hash: &str) -> String {
+    let mut server = 31_u8;
+    for byte in hash.as_bytes().iter().take(38) {
+        server ^= *byte;
+    }
+    format!("https://t{}.rbxcdn.com/{}", server % 8, hash)
+}
+
+fn read_limited_content(
+    response: reqwest::blocking::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if !response.status().is_success() {
+        return Err(format!("{label}: HTTP {}", response.status()));
+    }
+    let mut limited = response.take(max_bytes as u64 + 1);
+    let mut bytes = Vec::new();
+    limited.read_to_end(&mut bytes).map_err(|e| format!("{label}: read failed: {e}"))?;
+    if bytes.len() > max_bytes {
+        return Err(format!("{label}: file exceeds {} MB", max_bytes / 1024 / 1024));
+    }
+    Ok(bytes)
+}
+
+fn download_roblox_avatar(
+    client: &reqwest::blocking::Client,
+    username: &str,
+    api_key: &str,
+    texture_cache: &Path,
+) -> Result<(GameAvatar, HashMap<String, Vec<u8>>), String> {
+    let body = serde_json::json!({
+        "usernames": [username.trim()],
+        "excludeBannedUsers": true
+    });
+    let lookup = client
+        .post("https://users.roblox.com/v1/usernames/users")
+        .json(&body)
+        .send()
+        .map_err(|e| format!("Roblox username lookup failed: {e}"))?;
+    let lookup_status = lookup.status();
+    let lookup_json: serde_json::Value = lookup
+        .json()
+        .map_err(|e| format!("Roblox username lookup returned invalid JSON: {e}"))?;
+    if !lookup_status.is_success() {
+        return Err(format!("Roblox username lookup: HTTP {lookup_status}: {lookup_json}"));
+    }
+    let user = lookup_json
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|items| items.first())
+        .ok_or_else(|| format!("Roblox username '{}' was not found", username.trim()))?;
+    let user_id = user.get("id").and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| "Roblox did not return a numeric user ID".to_string())?;
+    let canonical_username = user.get("name").and_then(serde_json::Value::as_str)
+        .unwrap_or(username.trim()).to_string();
+
+    let endpoint = format!("https://thumbnails.roblox.com/v1/users/avatar-3d?userId={user_id}");
+    let mut image_url = None;
+    let mut last_state = "Unknown".to_string();
+    for attempt in 0..10 {
+        let response = request_with_rate_limit(client, &endpoint, Some(api_key))
+            .map_err(|e| format!("3D avatar endpoint (requires Thumbnails: Read): {e}"))?;
+        let data: serde_json::Value = response.json()
+            .map_err(|e| format!("3D avatar endpoint returned invalid JSON: {e}"))?;
+        last_state = data.get("state").and_then(serde_json::Value::as_str)
+            .unwrap_or("Unknown").to_string();
+        image_url = data.get("imageUrl").and_then(serde_json::Value::as_str).map(str::to_string);
+        if image_url.is_some() {
+            break;
+        }
+        if attempt < 9 {
+            thread::sleep(Duration::from_millis(900));
+        }
+    }
+
+    let image_url = image_url.ok_or_else(|| format!("Roblox did not prepare the 3D avatar (state: {last_state})"))?;
+    if !image_url.starts_with("https://") {
+        return Err("Roblox returned an unsafe avatar metadata URL".to_string());
+    }
+    let metadata_response = request_with_rate_limit(client, &image_url, None)?;
+    let metadata: serde_json::Value = metadata_response.json()
+        .map_err(|e| format!("3D avatar metadata is invalid: {e}"))?;
+    let obj_hash = metadata.get("obj").and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "Roblox did not return an OBJ mesh hash".to_string())?;
+    let mtl_hash = metadata.get("mtl").and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "Roblox did not return an MTL material hash".to_string())?;
+
+    let obj_response = request_with_rate_limit(client, &roblox_cdn_url(obj_hash), None)?;
+    let obj_bytes = read_limited_content(obj_response, 48 * 1024 * 1024, "avatar OBJ")?;
+    let obj = String::from_utf8(obj_bytes)
+        .map_err(|e| format!("avatar OBJ is not UTF-8: {e}"))?;
+
+    let mtl_response = request_with_rate_limit(client, &roblox_cdn_url(mtl_hash), None)?;
+    let mtl_bytes = read_limited_content(mtl_response, 4 * 1024 * 1024, "avatar MTL")?;
+    let mtl = String::from_utf8_lossy(&mtl_bytes).to_string();
+
+    let texture_hashes: Vec<String> = metadata.get("textures")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| items.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+
+    let mut textures = HashMap::new();
+    for hash in texture_hashes.into_iter().take(32) {
+        let cached = texture_cache.join(format!("avatar_{hash}.image"));
+        let bytes = if let Ok(bytes) = fs::read(&cached) {
+            if image::load_from_memory(&bytes).is_ok() {
+                bytes
+            } else {
+                let response = request_with_rate_limit(client, &roblox_cdn_url(&hash), None)?;
+                let bytes = read_limited_content(response, MAX_TEXTURE_BYTES, "avatar texture")?;
+                if image::load_from_memory(&bytes).is_err() {
+                    continue;
+                }
+                let _ = fs::write(&cached, &bytes);
+                bytes
+            }
+        } else {
+            let response = request_with_rate_limit(client, &roblox_cdn_url(&hash), None)?;
+            let bytes = read_limited_content(response, MAX_TEXTURE_BYTES, "avatar texture")?;
+            if image::load_from_memory(&bytes).is_err() {
+                continue;
+            }
+            let _ = fs::write(&cached, &bytes);
+            bytes
+        };
+        textures.insert(hash, bytes);
+    }
+
+    let read_aabb = |axis: &str, fallback: f32, side: &str| {
+        metadata.get("aabb")
+            .and_then(|aabb| aabb.get(side))
+            .and_then(|point| point.get(axis))
+            .and_then(serde_json::Value::as_f64)
+            .map(|value| value as f32)
+            .unwrap_or(fallback)
+    };
+
+    let avatar = GameAvatar {
+        username: canonical_username,
+        user_id,
+        obj,
+        mtl,
+        bounds_min: [
+            read_aabb("x", -1.0, "min"),
+            read_aabb("y", 0.0, "min"),
+            read_aabb("z", -1.0, "min"),
+        ],
+        bounds_max: [
+            read_aabb("x", 1.0, "max"),
+            read_aabb("y", 6.0, "max"),
+            read_aabb("z", 1.0, "max"),
+        ],
+    };
+
+    Ok((avatar, textures))
 }
 
 fn parse_args() -> Result<(PathBuf, PathBuf, PathBuf), String> {
