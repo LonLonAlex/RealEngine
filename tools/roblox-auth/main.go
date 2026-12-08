@@ -28,19 +28,27 @@ const (
 )
 
 type status struct {
-	State       string `json:"state"`
-	Message     string `json:"message,omitempty"`
-	UserID      string `json:"userId,omitempty"`
-	Username    string `json:"username,omitempty"`
-	DisplayName string `json:"displayName,omitempty"`
-	ProfileURL  string `json:"profileUrl,omitempty"`
+	State       string    `json:"state"`
+	Message     string    `json:"message,omitempty"`
+	UserID      string    `json:"userId,omitempty"`
+	Username    string    `json:"username,omitempty"`
+	DisplayName string    `json:"displayName,omitempty"`
+	ProfileURL  string    `json:"profileUrl,omitempty"`
 	UpdatedAt   time.Time `json:"updatedAt"`
 }
 
 type tokenResponse struct {
-	AccessToken string `json:"access_token"`
-	TokenType   string `json:"token_type"`
-	ExpiresIn   int    `json:"expires_in"`
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	TokenType    string `json:"token_type"`
+	ExpiresIn    int    `json:"expires_in"`
+}
+
+type storedSession struct {
+	ClientID     string `json:"clientId"`
+	AccessToken  string `json:"accessToken"`
+	RefreshToken string `json:"refreshToken"`
+	ExpiresAt    int64  `json:"expiresAt"`
 }
 
 type userInfo struct {
@@ -52,7 +60,8 @@ type userInfo struct {
 
 func main() {
 	clientID := flag.String("client-id", "", "Roblox OAuth public client ID")
-	logout := flag.Bool("logout", false, "clear the saved Roblox account link")
+	logout := flag.Bool("logout", false, "disconnect the Roblox account")
+	printToken := flag.Bool("token", false, "print a current access token for the asset converter")
 	flag.Parse()
 
 	dir, err := appDataDir()
@@ -62,7 +71,17 @@ func main() {
 	statusPath := filepath.Join(dir, "roblox-auth-status.json")
 	accountPath := filepath.Join(dir, "roblox-account.json")
 
+	if *printToken {
+		token, err := currentAccessToken()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Print(token)
+		return
+	}
 	if *logout {
+		_ = os.Remove(sessionPath())
 		_ = os.Remove(accountPath)
 		writeStatus(statusPath, status{State: "signed_out", Message: "Roblox account disconnected"})
 		return
@@ -88,6 +107,11 @@ func appDataDir() (string, error) {
 		return "", err
 	}
 	return dir, nil
+}
+
+func sessionPath() string {
+	root := os.Getenv("LOCALAPPDATA")
+	return filepath.Join(root, "CondeCodeStudio", "roblox-session.bin")
 }
 
 func randomURLToken(size int) (string, error) {
@@ -131,7 +155,7 @@ func login(clientID, statusPath, accountPath string) error {
 	query := url.Values{}
 	query.Set("client_id", clientID)
 	query.Set("redirect_uri", redirectURI)
-	query.Set("scope", "openid profile")
+	query.Set("scope", "openid profile legacy-asset:manage")
 	query.Set("response_type", "code")
 	query.Set("state", state)
 	query.Set("code_challenge", challenge)
@@ -159,6 +183,7 @@ func login(clientID, statusPath, accountPath string) error {
 			if description == "" {
 				description = oauthErr
 			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			_, _ = io.WriteString(w, "<html><body><h2>Roblox sign-in was not completed.</h2>You can close this tab and return to RBX2EXE.</body></html>")
 			select {
 			case result <- callbackResult{err: fmt.Errorf("Roblox authorization was declined: %s", description)}:
@@ -233,6 +258,9 @@ func login(clientID, statusPath, accountPath string) error {
 	if err := json.Unmarshal(body, &token); err != nil || token.AccessToken == "" {
 		return errors.New("Roblox returned an invalid sign-in token response.")
 	}
+	if token.RefreshToken == "" {
+		return errors.New("Roblox did not return a refresh token. Check that the OAuth app is configured as a public PKCE client.")
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, userInfoURL, nil)
 	if err != nil {
@@ -259,10 +287,20 @@ func login(clientID, statusPath, accountPath string) error {
 		user.Name = user.PreferredUsername
 	}
 
+	session := storedSession{
+		ClientID: clientID, AccessToken: token.AccessToken,
+		RefreshToken: token.RefreshToken,
+		ExpiresAt: time.Now().Add(time.Duration(token.ExpiresIn) * time.Second).Unix(),
+	}
+	if err := saveSession(session); err != nil {
+		return fmt.Errorf("could not securely save the Roblox session: %w", err)
+	}
+
 	linked := status{
 		State: "connected", UserID: user.Subject,
 		Username: user.PreferredUsername, DisplayName: user.Name,
 		ProfileURL: user.Profile,
+		Message: "Roblox account connected; Asset Delivery access is enabled.",
 	}
 	data, err := json.MarshalIndent(linked, "", "  ")
 	if err != nil {
@@ -278,4 +316,51 @@ func login(clientID, statusPath, accountPath string) error {
 	}
 	writeStatus(statusPath, linked)
 	return nil
+}
+
+func currentAccessToken() (string, error) {
+	session, err := loadSession()
+	if err != nil {
+		return "", errors.New("no Roblox account is connected; sign in from Settings → Roblox first")
+	}
+	if session.AccessToken != "" && time.Now().Unix() < session.ExpiresAt-60 {
+		return session.AccessToken, nil
+	}
+	if session.RefreshToken == "" || session.ClientID == "" {
+		return "", errors.New("Roblox session expired; sign in again from Settings → Roblox")
+	}
+
+	form := url.Values{}
+	form.Set("grant_type", "refresh_token")
+	form.Set("client_id", session.ClientID)
+	form.Set("refresh_token", session.RefreshToken)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", err
+	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return "", fmt.Errorf("Roblox token refresh failed: %w", err)
+	}
+	defer response.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return "", fmt.Errorf("Roblox token refresh returned HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var refreshed tokenResponse
+	if err := json.Unmarshal(body, &refreshed); err != nil || refreshed.AccessToken == "" {
+		return "", errors.New("Roblox returned an invalid refreshed token.")
+	}
+	session.AccessToken = refreshed.AccessToken
+	if refreshed.RefreshToken != "" {
+		session.RefreshToken = refreshed.RefreshToken
+	}
+	session.ExpiresAt = time.Now().Add(time.Duration(refreshed.ExpiresIn) * time.Second).Unix()
+	if err := saveSession(session); err != nil {
+		return "", fmt.Errorf("could not securely update the Roblox session: %w", err)
+	}
+	return session.AccessToken, nil
 }
