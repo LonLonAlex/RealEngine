@@ -267,11 +267,18 @@ struct ImportedPart {
 
 #[derive(Resource, Default)]
 struct TextureImportState {
-    receiver: Option<Mutex<Receiver<TextureDownloadResult>>>,
+    receiver: Option<Mutex<Receiver<TextureDownloadEvent>>>,
     material_bindings: HashMap<String, Vec<Handle<StandardMaterial>>>,
     expected: usize,
     loaded: usize,
     failed: usize,
+    attempted: usize,
+    recent_errors: VecDeque<String>,
+}
+
+enum TextureDownloadEvent {
+    RequestStarted { asset_id: String, endpoint: String },
+    Finished(TextureDownloadResult),
 }
 
 struct TextureDownloadResult {
@@ -365,10 +372,45 @@ fn roblox_texture_cache_dir() -> PathBuf {
 
 const MAX_ROBLOX_ASSET_BYTES: usize = 24 * 1024 * 1024;
 
+fn read_limited_response(
+    response: reqwest::blocking::Response,
+    asset_id: &str,
+) -> Result<Vec<u8>, String> {
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+
+    let mut limited = response.take(MAX_ROBLOX_ASSET_BYTES as u64 + 1);
+    let mut bytes = Vec::new();
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("ошибка чтения ответа: {error}"))?;
+
+    if bytes.len() > MAX_ROBLOX_ASSET_BYTES {
+        return Err(String::from("ответ больше 24 МБ"));
+    }
+    image::load_from_memory(&bytes)
+        .map_err(|error| format!("ответ не является изображением: {error}"))?;
+    let _ = asset_id;
+    Ok(bytes)
+}
+
+fn send_texture_request_event(
+    sender: &mpsc::Sender<TextureDownloadEvent>,
+    asset_id: &str,
+    endpoint: &str,
+) {
+    let _ = sender.send(TextureDownloadEvent::RequestStarted {
+        asset_id: asset_id.to_string(),
+        endpoint: endpoint.to_string(),
+    });
+}
+
 fn fetch_roblox_asset_bytes(
     client: &reqwest::blocking::Client,
     asset_id: &str,
     cache_dir: &Path,
+    sender: &mpsc::Sender<TextureDownloadEvent>,
 ) -> Result<Vec<u8>, String> {
     let cache_file = cache_dir.join(format!("{asset_id}.asset"));
     if let Ok(bytes) = fs::read(&cache_file) {
@@ -381,54 +423,106 @@ fn fetch_roblox_asset_bytes(
     }
 
     fs::create_dir_all(cache_dir)
-        .map_err(|error| format!("Не удалось создать кэш текстур: {error}"))?;
+        .map_err(|error| format!("не удалось создать кэш: {error}"))?;
 
-    // Only numeric Roblox IDs from the place file are requested. Arbitrary URLs
-    // stored in a place are never fetched.
-    let endpoints = [
-        format!("https://assetdelivery.roblox.com/v1/assetId/{asset_id}"),
-        format!("https://assetdelivery.roblox.com/v1/asset/?id={asset_id}"),
-    ];
-    let mut last_error = String::from("Roblox не вернул изображение");
+    // Current Asset Delivery API returns temporary CDN URLs in JSON.
+    // The CDN URL is then requested separately for the actual image bytes.
+    let metadata_url = format!("https://assetdelivery.roblox.com/v2/assetId/{asset_id}");
+    send_texture_request_event(sender, asset_id, &metadata_url);
+    let mut errors = Vec::new();
 
-    for url in endpoints {
-        let response = match client.get(&url).send() {
-            Ok(response) => response,
-            Err(error) => {
-                last_error = format!("Ошибка соединения: {error}");
-                continue;
+    match client
+        .get(&metadata_url)
+        .header("Accept", "application/json")
+        .send()
+    {
+        Ok(response) if response.status().is_success() => {
+            let status = response.status();
+            match response.text() {
+                Ok(body) => match serde_json::from_str::<serde_json::Value>(&body) {
+                    Ok(json) => {
+                        let locations = json
+                            .get("locations")
+                            .and_then(serde_json::Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+
+                        if locations.is_empty() {
+                            errors.push(format!("Asset Delivery v2: HTTP {status}, нет locations"));
+                        }
+
+                        for location in locations {
+                            let cdn_url = location
+                                .get("location")
+                                .and_then(serde_json::Value::as_str)
+                                .or_else(|| location.as_str());
+
+                            let Some(cdn_url) = cdn_url else {
+                                continue;
+                            };
+                            if !cdn_url.starts_with("https://") {
+                                errors.push(String::from("Roblox вернул небезопасный CDN URL"));
+                                continue;
+                            }
+
+                            send_texture_request_event(sender, asset_id, cdn_url);
+                            match client.get(cdn_url).send() {
+                                Ok(response) => match read_limited_response(response, asset_id) {
+                                    Ok(bytes) => {
+                                        let _ = fs::write(&cache_file, &bytes);
+                                        return Ok(bytes);
+                                    }
+                                    Err(error) => errors.push(format!("CDN: {error}")),
+                                },
+                                Err(error) => errors.push(format!("ошибка CDN-соединения: {error}")),
+                            }
+                        }
+                    }
+                    Err(error) => errors.push(format!("Asset Delivery v2 вернул некорректный JSON: {error}")),
+                },
+                Err(error) => errors.push(format!("не удалось прочитать Asset Delivery v2: {error}")),
             }
-        };
-
-        if !response.status().is_success() {
-            last_error = format!("Roblox вернул HTTP {}", response.status());
-            continue;
         }
-
-        let mut limited = response.take(MAX_ROBLOX_ASSET_BYTES as u64 + 1);
-        let mut bytes = Vec::new();
-        if let Err(error) = limited.read_to_end(&mut bytes) {
-            last_error = format!("Ошибка чтения текстуры: {error}");
-            continue;
-        }
-        if bytes.len() > MAX_ROBLOX_ASSET_BYTES {
-            last_error = String::from("Текстура больше лимита 24 МБ");
-            continue;
-        }
-        if image::load_from_memory(&bytes).is_err() {
-            last_error = String::from("Asset ID не вернул поддерживаемое изображение");
-            continue;
-        }
-
-        let _ = fs::write(&cache_file, &bytes);
-        return Ok(bytes);
+        Ok(response) => errors.push(format!("Asset Delivery v2: HTTP {}", response.status())),
+        Err(error) => errors.push(format!("Asset Delivery v2 connection: {error}")),
     }
 
-    Err(last_error)
+    // Compatibility fallback: legacy endpoints return or redirect to the
+    // asset bytes directly. Keep these after the documented v2 route.
+    let legacy_endpoints = [
+        format!("https://assetdelivery.roblox.com/v1/asset/?id={asset_id}"),
+        format!("https://assetdelivery.roblox.com/v1/assetId/{asset_id}"),
+        format!("https://www.roblox.com/asset/?id={asset_id}"),
+    ];
+
+    for url in legacy_endpoints {
+        send_texture_request_event(sender, asset_id, &url);
+        match client.get(&url).send() {
+            Ok(response) => match read_limited_response(response, asset_id) {
+                Ok(bytes) => {
+                    let _ = fs::write(&cache_file, &bytes);
+                    return Ok(bytes);
+                }
+                Err(error) => errors.push(format!("{}: {error}", url)),
+            },
+            Err(error) => errors.push(format!("{}: {error}", url)),
+        }
+    }
+
+    let detail = errors
+        .into_iter()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    Err(if detail.is_empty() {
+        String::from("Roblox не вернул изображение")
+    } else {
+        detail
+    })
 }
 
-fn start_texture_downloads(asset_ids: Vec<String>) -> Receiver<TextureDownloadResult> {
-    let (sender, receiver) = mpsc::channel::<TextureDownloadResult>();
+fn start_texture_downloads(asset_ids: Vec<String>) -> Receiver<TextureDownloadEvent> {
+    let (sender, receiver) = mpsc::channel::<TextureDownloadEvent>();
     let queue = Arc::new(Mutex::new(VecDeque::from(asset_ids)));
     let cache_dir = roblox_texture_cache_dir();
     let worker_count = queue
@@ -442,10 +536,13 @@ fn start_texture_downloads(asset_ids: Vec<String>) -> Receiver<TextureDownloadRe
         let cache_dir = cache_dir.clone();
 
         thread::spawn(move || {
+            // Report thread startup before building the HTTP client. If the
+            // client cannot initialise, the UI now shows the actual reason
+            // instead of silently reporting 0 downloaded images.
             let client = reqwest::blocking::Client::builder()
                 .connect_timeout(Duration::from_secs(8))
                 .timeout(Duration::from_secs(25))
-                .user_agent("RealEngine Studio Roblox texture importer")
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) RealEngineStudio/0.4")
                 .build();
 
             let client = match client {
@@ -453,10 +550,10 @@ fn start_texture_downloads(asset_ids: Vec<String>) -> Receiver<TextureDownloadRe
                 Err(error) => {
                     if let Ok(mut items) = queue.lock() {
                         while let Some(asset_id) = items.pop_front() {
-                            let _ = sender.send(TextureDownloadResult {
+                            let _ = sender.send(TextureDownloadEvent::Finished(TextureDownloadResult {
                                 asset_id,
-                                decoded: Err(format!("Не удалось создать HTTP-клиент: {error}")),
-                            });
+                                decoded: Err(format!("HTTP client initialization failed: {error}")),
+                            }));
                         }
                     }
                     return;
@@ -472,11 +569,11 @@ fn start_texture_downloads(asset_ids: Vec<String>) -> Receiver<TextureDownloadRe
                     break;
                 };
 
-                let decoded = fetch_roblox_asset_bytes(&client, &asset_id, &cache_dir)
+                let decoded = fetch_roblox_asset_bytes(&client, &asset_id, &cache_dir, &sender)
                     .and_then(|bytes| {
                         let decoded = image::load_from_memory(&bytes)
-                            .map_err(|error| format!("Не удалось декодировать изображение: {error}"))?;
-                        // Keep the original in disk cache, but limit preview GPU memory.
+                            .map_err(|error| format!("не удалось декодировать изображение: {error}"))?;
+                        // Original bytes remain in disk cache; preview GPU image is capped at 2048px.
                         let rgba = decoded.thumbnail(2048, 2048).to_rgba8();
                         Ok(DecodedTexture {
                             width: rgba.width(),
@@ -486,7 +583,10 @@ fn start_texture_downloads(asset_ids: Vec<String>) -> Receiver<TextureDownloadRe
                     });
 
                 if sender
-                    .send(TextureDownloadResult { asset_id, decoded })
+                    .send(TextureDownloadEvent::Finished(TextureDownloadResult {
+                        asset_id,
+                        decoded,
+                    }))
                     .is_err()
                 {
                     break;
@@ -548,12 +648,12 @@ fn apply_texture_downloads(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut state: ResMut<EditorState>,
 ) {
-    let mut completed = Vec::with_capacity(8);
+    let mut events = Vec::with_capacity(32);
     if let Some(receiver) = importer.receiver.as_ref() {
         if let Ok(receiver) = receiver.lock() {
-            for _ in 0..8 {
+            for _ in 0..32 {
                 match receiver.try_recv() {
-                    Ok(result) => completed.push(result),
+                    Ok(event) => events.push(event),
                     Err(mpsc::TryRecvError::Empty)
                     | Err(mpsc::TryRecvError::Disconnected) => break,
                 }
@@ -561,44 +661,78 @@ fn apply_texture_downloads(
         }
     }
 
-    let had_updates = !completed.is_empty();
-    for result in completed {
-        match result.decoded {
-            Ok(decoded) => {
-                let texture = images.add(Image::new(
-                    Extent3d {
-                        width: decoded.width,
-                        height: decoded.height,
-                        depth_or_array_layers: 1,
-                    },
-                    TextureDimension::D2,
-                    decoded.rgba,
-                    TextureFormat::Rgba8UnormSrgb,
-                    default(),
-                ));
+    let had_updates = !events.is_empty();
+    for event in events {
+        match event {
+            TextureDownloadEvent::RequestStarted { asset_id, endpoint } => {
+                importer.attempted += 1;
+                state.status = format!(
+                    "Текстуры Roblox: запрос {} / {} — {} ({})",
+                    importer.attempted,
+                    importer.expected,
+                    asset_id,
+                    endpoint
+                );
+            }
+            TextureDownloadEvent::Finished(result) => {
+                match result.decoded {
+                    Ok(decoded) => {
+                        let texture = images.add(Image::new(
+                            Extent3d {
+                                width: decoded.width,
+                                height: decoded.height,
+                                depth_or_array_layers: 1,
+                            },
+                            TextureDimension::D2,
+                            decoded.rgba,
+                            TextureFormat::Rgba8UnormSrgb,
+                            default(),
+                        ));
 
-                if let Some(handles) = importer.material_bindings.get(&result.asset_id) {
-                    for handle in handles {
-                        if let Some(material) = materials.get_mut(handle) {
-                            material.base_color_texture = Some(texture.clone());
+                        if let Some(handles) = importer.material_bindings.get(&result.asset_id) {
+                            for handle in handles {
+                                if let Some(material) = materials.get_mut(handle) {
+                                    material.base_color_texture = Some(texture.clone());
+                                }
+                            }
                         }
+                        importer.loaded += 1;
+                    }
+                    Err(error) => {
+                        importer.failed += 1;
+                        if importer.recent_errors.len() >= 3 {
+                            importer.recent_errors.pop_front();
+                        }
+                        importer.recent_errors.push_back(format!(
+                            "{}: {}",
+                            result.asset_id,
+                            error.chars().take(180).collect::<String>()
+                        ));
                     }
                 }
-                importer.loaded += 1;
             }
-            Err(_) => importer.failed += 1,
         }
     }
 
     if importer.expected > 0 && importer.loaded + importer.failed >= importer.expected {
         importer.receiver = None;
+        let error_detail = importer
+            .recent_errors
+            .front()
+            .map(|error| format!(" Первая ошибка: {error}"))
+            .unwrap_or_default();
         state.status = format!(
-            "Текстуры Roblox: загружено {}, недоступно {} (из {}).",
-            importer.loaded, importer.failed, importer.expected
+            "Текстуры Roblox: {}/{} загружено; запросов: {}; ошибок: {}.{}",
+            importer.loaded,
+            importer.expected,
+            importer.attempted,
+            importer.failed,
+            error_detail
         );
     } else if importer.expected > 0 && had_updates {
         state.status = format!(
-            "Загрузка текстур Roblox: {} / {}",
+            "Текстуры Roblox: запросов {}, готово {}/{}",
+            importer.attempted,
             importer.loaded + importer.failed,
             importer.expected
         );
@@ -1880,6 +2014,8 @@ fn editor_ui(
                 texture_import.expected = texture_ids.len();
                 texture_import.loaded = 0;
                 texture_import.failed = 0;
+                texture_import.attempted = 0;
+                texture_import.recent_errors.clear();
 
                 for part in imported.parts {
                     focus_sum += part.position;
