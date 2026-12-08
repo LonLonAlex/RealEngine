@@ -221,7 +221,7 @@ fn is_gui_object(class: &str) -> bool {
     )
 }
 
-fn build_package(path: &Path, api_key: Option<&str>) -> Result<GamePackage, String> {
+fn build_package(path: &Path, api_key: Option<&str>, avatar_username: Option<&str>) -> Result<GamePackage, String> {
     let dom = read_place(path)?;
     let mut objects = Vec::new();
     let mut gui = Vec::<GameGuiElement>::new();
@@ -439,6 +439,7 @@ fn build_package(path: &Path, api_key: Option<&str>) -> Result<GamePackage, Stri
         objects,
         gui,
         scripts,
+        avatar: None,
         embedded_textures: HashMap::new(),
         warnings,
     };
@@ -495,6 +496,42 @@ fn build_package(path: &Path, api_key: Option<&str>) -> Result<GamePackage, Stri
             package.warnings.push(format!(
                 "{} textures/images were found, but Roblox now requires authenticated Asset Delivery for many assets. Set RE_ASSET_API_KEY to an Open Cloud key with legacy-asset:manage and access to those assets before building.",
                 texture_ids.len()
+            ));
+        }
+    }
+
+    if let Some(username) = avatar_username.filter(|name| !name.trim().is_empty()) {
+        if let Some(api_key) = api_key.filter(|key| !key.trim().is_empty()) {
+            println!("Loading Roblox 3D avatar for @{}...", username.trim());
+            let client = reqwest::blocking::Client::builder()
+                .connect_timeout(Duration::from_secs(12))
+                .timeout(Duration::from_secs(60))
+                .user_agent("RealEngineCompiler/0.3")
+                .build()
+                .map_err(|e| format!("Cannot create avatar HTTP client: {e}"))?;
+            fs::create_dir_all(&cache_dir).map_err(|e| format!("Cannot create avatar cache: {e}"))?;
+            match download_roblox_avatar(&client, username, api_key, &cache_dir) {
+                Ok((avatar, avatar_textures)) => {
+                    let avatar_texture_count = avatar_textures.len();
+                    for (hash, bytes) in avatar_textures {
+                        package.embedded_textures.insert(hash, BASE64.encode(bytes));
+                    }
+                    package.warnings.push(format!(
+                        "Embedded static 3D avatar for @{} (UserId {}, {} textures). Original Roblox skeletal animations are not included by Avatar 3D API.",
+                        avatar.username, avatar.user_id, avatar_texture_count
+                    ));
+                    println!("Avatar ready: @{} ({} textures).", avatar.username, avatar_texture_count);
+                    package.avatar = Some(avatar);
+                }
+                Err(error) => {
+                    package.warnings.push(format!("Could not embed Roblox avatar @{}: {error}. A fallback R6 character will be used.", username.trim()));
+                    println!("Avatar download skipped: {error}");
+                }
+            }
+        } else {
+            package.warnings.push(format!(
+                "Roblox avatar @{} was requested, but no Open Cloud key was provided. Enable Thumbnails: Read and legacy-asset:manage and enter the key to embed the avatar.",
+                username.trim()
             ));
         }
     }
@@ -831,11 +868,16 @@ fn run() -> Result<(), String> {
     }
 
     let api_key = env::var("RE_ASSET_API_KEY").ok();
-    println!("RealEngine Compiler 0.2");
+    let avatar_username = env::var("RE_ROBLOX_USERNAME").ok();
+    println!("RealEngine Compiler 0.3");
     println!("Importing: {}", input.display());
-    let package = build_package(&input, api_key.as_deref())?;
-    println!("Scene: {} objects, {} GUI elements, {} Luau scripts, {} textures embedded.",
-        package.objects.len(), package.gui.len(), package.scripts.len(), package.embedded_textures.len());
+    let package = build_package(&input, api_key.as_deref(), avatar_username.as_deref())?;
+    println!("Scene: {} objects, {} GUI elements, {} Luau scripts, {} textures embedded, avatar: {}.",
+        package.objects.len(),
+        package.gui.len(),
+        package.scripts.len(),
+        package.embedded_textures.len(),
+        package.avatar.as_ref().map(|avatar| avatar.username.as_str()).unwrap_or("fallback"));
 
     let json = serde_json::to_vec(&package).map_err(|e| format!("Cannot serialize game package: {e}"))?;
     if json.len() > 1024 * 1024 * 1024 {
