@@ -1,4 +1,5 @@
 use bevy::{
+    math::EulerRot,
     input::mouse::{MouseMotion, MouseWheel},
     prelude::*,
 };
@@ -23,7 +24,7 @@ fn main() {
             }),
             ..default()
         }))
-        .add_plugins(EguiPlugin::default())
+        .add_plugins(EguiPlugin)
         .add_systems(Startup, setup_scene)
         .add_systems(Update, (camera_controls, editor_ui, simulate_scene))
         .run();
@@ -498,7 +499,7 @@ fn editor_ui(
                         ui.collapsing("Размер", |ui| {
                             ui.horizontal(|ui| {
                                 ui.label("X");
-                                ui.add(egui::DragValue::new(&mut transform.scale.x).speed(0.05).range(0.05..=100.0));
+                                ui.add(egui::DragValue::new(&mut transform.scale.x).speed(0.05).clamp_range(0.05..=100.0));
                             });
                             ui.horizontal(|ui| {
                                 ui.label("Y");
