@@ -295,33 +295,41 @@ fn game_gui(
                     if !element.visible {
                         continue;
                     }
-                    match element.class_name.as_str() {
-                        "TextButton" | "ImageButton" => {
-                            let text = if element.text.is_empty() { &element.name } else { &element.text };
-                            if ui.add(egui::Button::new(
-                                egui::RichText::new(text).color(egui_color(element.text_color))
-                            )).clicked() {
-                                ui_state.last_action = format!("Button clicked: {}", element.name);
-                            }
-                        }
-                        "TextBox" => {
-                            let value = ui_state.text_inputs.entry(index).or_insert_with(|| element.text.clone());
-                            ui.text_edit_singleline(value);
-                        }
-                        "Frame" => {
-                            ui.group(|ui| {
-                                if !element.name.is_empty() {
-                                    ui.label(egui::RichText::new(&element.name).strong());
+                    egui::Frame::group(ui.style())
+                        .fill(egui_color(element.background_color))
+                        .show(ui, |ui| {
+                            match element.class_name.as_str() {
+                                "TextButton" | "ImageButton" => {
+                                    let text = if element.text.is_empty() {
+                                        element.name.as_str()
+                                    } else {
+                                        element.text.as_str()
+                                    };
+                                    if ui.add(egui::Button::new(
+                                        egui::RichText::new(text).color(egui_color(element.text_color))
+                                    )).clicked() {
+                                        ui_state.last_action = format!("Button clicked: {}", element.name);
+                                    }
                                 }
-                            });
-                        }
-                        "ImageLabel" => {
-                            ui.label(format!("[Image] {}", element.name));
-                        }
-                        _ => {
-                            ui.label(egui::RichText::new(&element.text).color(egui_color(element.text_color)));
-                        }
-                    }
+                                "TextBox" => {
+                                    let value = ui_state.text_inputs
+                                        .entry(index)
+                                        .or_insert_with(|| element.text.clone());
+                                    ui.text_edit_singleline(value);
+                                }
+                                "Frame" => {
+                                    if !element.name.is_empty() {
+                                        ui.label(egui::RichText::new(&element.name).strong());
+                                    }
+                                }
+                                "ImageLabel" => {
+                                    ui.label(format!("[Image] {}", element.name));
+                                }
+                                _ => {
+                                    ui.label(egui::RichText::new(&element.text).color(egui_color(element.text_color)));
+                                }
+                            }
+                        });
                 }
                 if !ui_state.last_action.is_empty() {
                     ui.separator();
