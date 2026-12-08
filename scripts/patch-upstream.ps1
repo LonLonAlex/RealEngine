@@ -37,6 +37,61 @@ function Replace-Range([string]$Path, [string]$StartMarker, [string]$EndMarker,
     [System.IO.File]::WriteAllText($Path, $text, $utf8NoBom)
 }
 
+
+Replace-Once $editorPath 'namespace ccs {' @'
+namespace ccs {
+
+static std::wstring Utf8ToWide(const std::string& value) {
+    if (value.empty())
+        return {};
+    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                    value.data(), (int)value.size(),
+                                    nullptr, 0);
+    if (count <= 0)
+        return {};
+    std::wstring result((size_t)count, L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                        value.data(), (int)value.size(),
+                        result.data(), count);
+    return result;
+}
+
+static std::string WideToUtf8(const std::wstring& value) {
+    if (value.empty())
+        return {};
+    int count = WideCharToMultiByte(CP_UTF8, 0, value.data(),
+                                    (int)value.size(), nullptr, 0,
+                                    nullptr, nullptr);
+    if (count <= 0)
+        return {};
+    std::string result((size_t)count, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, value.data(), (int)value.size(),
+                        result.data(), count, nullptr, nullptr);
+    return result;
+}
+
+static std::wstring QuoteWindowsArgument(const std::wstring& value) {
+    std::wstring result = L"\"";
+    size_t slashes = 0;
+    for (wchar_t ch : value) {
+        if (ch == L'\\') {
+            ++slashes;
+        } else if (ch == L'"') {
+            result.append(slashes * 2 + 1, L'\\');
+            result.push_back(L'"');
+            slashes = 0;
+        } else {
+            result.append(slashes, L'\\');
+            slashes = 0;
+            result.push_back(ch);
+        }
+    }
+    result.append(slashes * 2, L'\\');
+    result.push_back(L'"');
+    return result;
+}
+'@ "UTF-8 and Unicode path conversion helpers"
+
 $oldFilter = @'
         save ? "CondeCode Place (*.ccsplace)\0*.ccsplace\0All (*.*)\0*.*\0"
              : "Places (*.ccsplace;*.rbxlx)\0*.ccsplace;*.rbxlx\0"
@@ -100,56 +155,6 @@ Replace-Once $editorPath $oldPlaceDialog $newPlaceDialog "Unicode-safe place fil
 
 
 $helper = @'
-static std::wstring Utf8ToWide(const std::string& value) {
-    if (value.empty())
-        return {};
-    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                                    value.data(), (int)value.size(),
-                                    nullptr, 0);
-    if (count <= 0)
-        return {};
-    std::wstring result((size_t)count, L'\0');
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                        value.data(), (int)value.size(),
-                        result.data(), count);
-    return result;
-}
-
-static std::string WideToUtf8(const std::wstring& value) {
-    if (value.empty())
-        return {};
-    int count = WideCharToMultiByte(CP_UTF8, 0, value.data(),
-                                    (int)value.size(), nullptr, 0,
-                                    nullptr, nullptr);
-    if (count <= 0)
-        return {};
-    std::string result((size_t)count, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, value.data(), (int)value.size(),
-                        result.data(), count, nullptr, nullptr);
-    return result;
-}
-
-static std::wstring QuoteWindowsArgument(const std::wstring& value) {
-    std::wstring result = L"\"";
-    size_t slashes = 0;
-    for (wchar_t ch : value) {
-        if (ch == L'\\') {
-            ++slashes;
-        } else if (ch == L'"') {
-            result.append(slashes * 2 + 1, L'\\');
-            result.push_back(L'"');
-            slashes = 0;
-        } else {
-            result.append(slashes, L'\\');
-            slashes = 0;
-            result.push_back(ch);
-        }
-    }
-    result.append(slashes * 2, L'\\');
-    result.push_back(L'"');
-    return result;
-}
-
 static bool ConvertRobloxPlace(const std::string& sourcePath,
                               std::string& convertedPath,
                               std::string* err) {
@@ -285,7 +290,8 @@ static bool ConvertRobloxPlace(const std::string& sourcePath,
     return true;
 }
 
-'@$doOpenMarker = "void EditorApp::DoOpenPath(const std::string& path) {"
+'@
+$doOpenMarker = "void EditorApp::DoOpenPath(const std::string& path) {"
 Replace-Once $editorPath $doOpenMarker ($helper + $doOpenMarker) "binary RBXL converter bridge"
 
 $oldImportBlock = @'
