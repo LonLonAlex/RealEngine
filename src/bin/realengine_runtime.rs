@@ -719,7 +719,10 @@ fn game_gui(
                     if is_button && response.hovered() {
                         fill = egui_color(element.background_color, (1.0 - element.background_transparency) * 0.82);
                     }
-                    ui.painter().rect_filled(rect, 0.0, fill);
+                    let rounding = (element.corner_radius[0] * rect.width().min(rect.height())
+                        + element.corner_radius[1])
+                        .clamp(0.0, rect.width().min(rect.height()) * 0.5);
+                    ui.painter().rect_filled(rect, rounding, fill);
                 }
 
                 if element.border_size > 0.0 {
