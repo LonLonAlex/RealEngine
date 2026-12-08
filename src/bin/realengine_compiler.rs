@@ -386,6 +386,39 @@ fn build_package(path: &Path, api_key: Option<&str>) -> Result<GamePackage, Stri
         }
     }
 
+    // Apply common layout/styling instances to their parent GuiObject.
+    for instance in dom.descendants() {
+        let class = instance.class.as_str();
+        let Some(parent_index) = gui_indices.get(&instance.parent()).copied() else {
+            continue;
+        };
+        let parent = &mut gui[parent_index];
+        match class {
+            "UIListLayout" => {
+                let fill = read_int(instance, "FillDirection", 1);
+                parent.layout_mode = if fill == 0 { 2 } else { 1 };
+                parent.layout_padding = read_udim(instance, "Padding", [0.0, 0.0]);
+                parent.layout_horizontal_alignment = read_int(instance, "HorizontalAlignment", 0);
+                parent.layout_vertical_alignment = read_int(instance, "VerticalAlignment", 0);
+            }
+            "UIPadding" => {
+                let left = read_udim(instance, "PaddingLeft", [0.0, 0.0]);
+                let top = read_udim(instance, "PaddingTop", [0.0, 0.0]);
+                let right = read_udim(instance, "PaddingRight", [0.0, 0.0]);
+                let bottom = read_udim(instance, "PaddingBottom", [0.0, 0.0]);
+                parent.padding = [left[0], left[1], top[0], top[1], right[0], right[1], bottom[0], bottom[1]];
+            }
+            "UICorner" => {
+                parent.corner_radius = read_udim(instance, "CornerRadius", [0.0, 0.0]);
+            }
+            "UIStroke" => {
+                parent.border_color = read_color(instance, "Color", parent.border_color);
+                parent.border_size = read_float(instance, "Thickness", parent.border_size).max(0.0);
+            }
+            _ => {}
+        }
+    }
+
     if objects.is_empty() && gui.is_empty() {
         return Err("No supported BasePart or ScreenGui/GuiObject instances were found in this file.".to_string());
     }
