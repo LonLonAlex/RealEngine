@@ -1212,4 +1212,7 @@ Replace-Once $sceneRendererPath @'
 
 Replace-Once $sceneRendererPath '    compositeShader_.SetFloat("uBloomStrength", bloom);' '    compositeShader_.SetFloat("uBloomStrength", bloomEnabled ? bloom : 0.0f);' "disable bloom contribution in low-load mode"
 
-Replace-Once $sceneRendererPath '    return vnoise(p) * 0.55 + vnoise(p * 2.13) * 0.28 +\n           vnoise(p * 4.41) * 0.17;' '    return vnoise(p);' "reduce procedural material noise octaves"
+Replace-Once $sceneRendererPath @'
+    return vnoise(p) * 0.55 + vnoise(p * 2.13) * 0.28 +
+           vnoise(p * 4.41) * 0.17;
+'@ '    return vnoise(p);' "reduce procedural material noise octaves"
