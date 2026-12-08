@@ -548,12 +548,56 @@ fn gui_content_rect(rect: egui::Rect, element: &game_format::GameGuiElement) -> 
 }
 
 
+fn run_luau_button_callback(source: &str, script_log: &mut RuntimeScriptLog) {
+    let lua = Lua::new();
+    let output = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let print_target = Arc::clone(&output);
+    let print_fn = match lua.create_function(move |_, values: MultiValue| {
+        let line = values.iter().map(|value| match value {
+            Value::String(text) => text.to_string_lossy().to_string(),
+            Value::Nil => "nil".to_string(),
+            other => format!("{other:?}"),
+        }).collect::<Vec<_>>().join("\\t");
+        if let Ok(mut lines) = print_target.lock() {
+            lines.push(line);
+        }
+        Ok(())
+    }) {
+        Ok(function) => function,
+        Err(error) => {
+            script_log.lines.push(format!("Button callback setup failed: {error}"));
+            return;
+        }
+    };
+    if let Err(error) = lua.globals().set("print", print_fn) {
+        script_log.lines.push(format!("Button callback setup failed: {error}"));
+        return;
+    }
+
+    let result = lua.load(source).set_name("GUI button callback").exec();
+    if let Ok(lines) = output.lock() {
+        for line in lines.iter() {
+            script_log.lines.push(format!("> {line}"));
+        }
+    }
+    match result {
+        Ok(()) => script_log.lines.push("✓ GUI button callback executed".to_string()),
+        Err(error) => script_log.lines.push(format!("✕ GUI button callback: {error}")),
+    }
+    if script_log.lines.len() > 80 {
+        let excess = script_log.lines.len() - 80;
+        script_log.lines.drain(0..excess);
+    }
+}
+
 fn game_gui(
     mut contexts: EguiContexts,
     package: Res<GamePackage>,
     textures: Res<RuntimeTextureHandles>,
     mut ui_state: ResMut<RuntimeUiState>,
     mut camera_state: ResMut<RuntimeCameraState>,
+    callbacks: Res<RuntimeScriptCallbacks>,
     mut script_log: ResMut<RuntimeScriptLog>,
     keyboard: Res<ButtonInput<KeyCode>>,
 ) {
@@ -792,6 +836,12 @@ fn game_gui(
 
                 if is_button && response.clicked() {
                     ui_state.last_action = format!("Button pressed: {}", element.name);
+                    let callback = callbacks.0.lock()
+                        .ok()
+                        .and_then(|handlers| handlers.get(&element.name).cloned());
+                    if let Some(source) = callback {
+                        run_luau_button_callback(&source, &mut script_log);
+                    }
                 }
             }
         });
