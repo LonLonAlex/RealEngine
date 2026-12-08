@@ -252,7 +252,7 @@ fn setup_game(
                     face_transform(face_texture.face),
                     Name::new(format!("Texture {} / {}", object.name, face_texture.asset_id)),
                 )).id();
-                commands.entity(entity).add_child(decal);
+                commands.entity(decal).set_parent(entity);
             }
         }
     }
@@ -292,7 +292,7 @@ fn setup_game(
             RuntimeLimb { role, base_rotation: Quat::IDENTITY },
             Name::new(format!("Player limb {role}")),
         )).id();
-        commands.entity(player).add_child(limb);
+        commands.entity(limb).set_parent(player);
     }
 
     let camera_target = spawn + Vec3::Y * 1.35;
