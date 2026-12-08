@@ -289,6 +289,12 @@ fn build_package(path: &Path, api_key: Option<&str>, avatar_username: Option<&st
             if let Some(id) = &image {
                 texture_ids.insert(id.clone());
             }
+            if matches!(class, "ScrollingFrame" | "VideoFrame" | "ViewportFrame") {
+                unsupported_gui_count += 1;
+            }
+            if !is_screen_gui && read_float(instance, "Rotation", 0.0).abs() > 0.001 {
+                warnings.push(format!("GUI object '{}' uses Rotation; rotated GUI drawing is not yet supported.", instance.name));
+            }
 
             let element = GameGuiElement {
                 class_name: class.to_string(),
