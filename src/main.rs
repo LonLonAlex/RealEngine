@@ -2037,7 +2037,8 @@ fn editor_ui(
 
     if delete_selected {
         if let Some(entity) = state.selected.take() {
-            commands.entity(entity).despawn();
+            // Imported Decal / Texture planes are children of their BasePart.
+            commands.entity(entity).despawn_recursive();
             state.status = "Объект удалён".to_string();
         }
     }
