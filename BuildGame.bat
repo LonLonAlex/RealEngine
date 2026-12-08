@@ -2,56 +2,33 @@
 setlocal
 title RealEngine Game Builder
 
-set "ROOT=%~dp0"
-set "COMPILER=%ROOT%realengine-compiler.exe"
-set "RUNTIME=%ROOT%realengine-runtime.exe"
+set "RE_COMPILER=%~dp0realengine-compiler.exe"
+set "RE_RUNTIME=%~dp0realengine-runtime.exe"
 
-echo ==========================================
-echo          RealEngine Game Builder
-echo ==========================================
-echo.
-
-if not exist "%COMPILER%" (
+if not exist "%RE_COMPILER%" (
     echo ERROR: realengine-compiler.exe was not found.
-    echo Extract all files from the GitHub Actions artifact into one folder.
+    echo Extract every file from the GitHub Actions artifact into one folder.
     pause
     exit /b 1
 )
 
-if not exist "%RUNTIME%" (
+if not exist "%RE_RUNTIME%" (
     echo ERROR: realengine-runtime.exe was not found.
-    echo Extract all files from the GitHub Actions artifact into one folder.
+    echo Extract every file from the GitHub Actions artifact into one folder.
     pause
     exit /b 1
 )
 
-if "%~1"=="" (
-    set /p "INPUT=Path to Roblox place/model (.rbxlx/.rbxl/.rbxm/.rbxmx): "
-) else (
-    set "INPUT=%~1"
-)
+powershell -NoProfile -STA -ExecutionPolicy Bypass -Command ^
+  "Add-Type -AssemblyName System.Windows.Forms; $open = New-Object System.Windows.Forms.OpenFileDialog; $open.Title = 'Select Roblox place or model'; $open.Filter = 'Roblox files (*.rbxl;*.rbxlx;*.rbxm;*.rbxmx)|*.rbxl;*.rbxlx;*.rbxm;*.rbxmx|All files (*.*)|*.*'; if ($open.ShowDialog() -ne 'OK') { exit 2 }; $save = New-Object System.Windows.Forms.SaveFileDialog; $save.Title = 'Save standalone game EXE'; $save.Filter = 'Windows executable (*.exe)|*.exe'; $save.FileName = 'Game.exe'; if ($save.ShowDialog() -ne 'OK') { exit 2 }; & $env:RE_COMPILER build $open.FileName --runtime $env:RE_RUNTIME --output $save.FileName; exit $LASTEXITCODE"
 
-if not exist "%INPUT%" (
-    echo ERROR: input file not found: "%INPUT%"
-    pause
-    exit /b 1
-)
-
-set "OUTPUT=%CD%\Game.exe"
-set /p "OUTPUT=Output EXE path [default: %CD%\Game.exe]: "
-if "%OUTPUT%"=="" set "OUTPUT=%CD%\Game.exe"
-
-echo.
-echo Starting build...
-"%COMPILER%" build "%INPUT%" --runtime "%RUNTIME%" --output "%OUTPUT%"
 if errorlevel 1 (
     echo.
-    echo BUILD FAILED. Read the errors above.
+    echo Build was cancelled or failed. Check the compiler output above.
     pause
     exit /b 1
 )
 
 echo.
-echo Game EXE successfully created:
-echo "%OUTPUT%"
+echo Standalone game EXE created successfully.
 pause
