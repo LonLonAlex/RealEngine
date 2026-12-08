@@ -683,7 +683,7 @@ Replace-Once $editorPath @'
             ImGui::Spacing();
             ImGui::Separator();
             if (robloxAuthState_ == "connected" && !robloxUsername_.empty()) {
-                ImGui::TextColored(theme::kText, "Connected to Roblox");
+                ImGui::TextColored(theme::kAccent, "Connected to Roblox");
                 ImGui::Text("Username: %s", robloxUsername_.c_str());
                 if (!robloxDisplayName_.empty() &&
                     robloxDisplayName_ != robloxUsername_)
@@ -733,6 +733,12 @@ Replace-Once $editorPath @'
 '@ "Roblox account settings UI"
 
 
+
+Replace-Once $settingsHeaderPath '#include "editor/Theme.h"' @'
+#include "editor/Theme.h"
+
+#include <string>
+'@ "explicit settings string include"
 
 Replace-Once $settingsHeaderPath @'
     float autosaveMinutes = 5.0f;
