@@ -5,9 +5,11 @@ use bevy::{
     window::PrimaryWindow,
 };
 use bevy_egui::{egui, EguiContexts, EguiPlugin};
-use bevy::render::mesh::{Indices, PrimitiveTopology};
+use bevy::render::mesh::Indices;
 use bevy::render::render_asset::RenderAssetUsages;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::render::render_resource::{
+    Extent3d, PrimitiveTopology, TextureDimension, TextureFormat,
+};
 use mlua::{Lua, MultiValue, Value};
 use serde::{Deserialize, Serialize};
 use std::{
