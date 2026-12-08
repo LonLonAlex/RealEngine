@@ -5,8 +5,8 @@ use bevy::{
     window::PrimaryWindow,
 };
 use bevy_egui::{egui, EguiContexts, EguiPlugin};
-use bevy::asset::RenderAssetUsages;
 use bevy::render::mesh::{Indices, PrimitiveTopology};
+use bevy::render::render_asset::RenderAssetUsages;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use mlua::{Lua, MultiValue, Value};
 use serde::{Deserialize, Serialize};
@@ -1469,7 +1469,6 @@ fn player_controller(
 }
 
 fn animate_fallback_avatar(
-    time: Res<Time>,
     runtime: Res<PlayerRuntime>,
     mut parts: Query<(&mut Transform, &CharacterLimb), With<FallbackAvatarPart>>,
     mut visuals: Query<&mut Transform, With<PlayerVisual>>,
@@ -1496,7 +1495,6 @@ fn animate_fallback_avatar(
         return;
     }
 
-    let _elapsed = time.elapsed_secs();
     let swing = runtime.walk_phase.sin() * 0.58;
     for (mut transform, limb) in &mut parts {
         let angle = match limb.role {
@@ -2422,14 +2420,24 @@ fn editor_ui(
 
             ui.add_space(10.0);
             ui.separator();
-            ui.label(egui::RichText::new("КАМЕРА").small().strong().color(egui::Color32::from_rgb(110, 170, 220)));
-            ui.small("ПКМ + мышь — вращение");
-            ui.small("Колесо — плавный зум");
-            ui.small("Средняя кнопка — панорама");
-            ui.small("WASD / Q / E — полёт");
-            ui.small("Shift — ускорение, F — фокус");
-            ui.small("ЛКМ — выбрать / двигать объект");
-            ui.small("1 / 2 / 3 / 4 — инструменты");
+            if state.playing {
+                ui.label(egui::RichText::new("ИГРОК").small().strong().color(egui::Color32::LIGHT_GREEN));
+                ui.small("WASD — движение");
+                ui.small("Shift — бег");
+                ui.small("Space — прыжок");
+                ui.small("ПКМ + мышь — вращение камеры");
+                ui.small("Колесо — дистанция камеры");
+                ui.small("■ Стоп — вернуться в редактор");
+            } else {
+                ui.label(egui::RichText::new("КАМЕРА").small().strong().color(egui::Color32::from_rgb(110, 170, 220)));
+                ui.small("ПКМ + мышь — вращение");
+                ui.small("Колесо — плавный зум");
+                ui.small("Средняя кнопка — панорама");
+                ui.small("WASD / Q / E — полёт");
+                ui.small("Shift — ускорение, F — фокус");
+                ui.small("ЛКМ — выбрать / двигать объект");
+                ui.small("1 / 2 / 3 / 4 — инструменты");
+            }
         });
 
     egui::SidePanel::right("realengine_inspector")
