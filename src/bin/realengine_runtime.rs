@@ -393,6 +393,7 @@ fn setup_game(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut texture_handles: ResMut<RuntimeTextureHandles>,
+    mut camera_state: ResMut<RuntimeCameraState>,
 ) {
     commands.spawn((
         DirectionalLight {
@@ -540,7 +541,6 @@ fn setup_game(
             Ok(groups) => {
                 avatar_loaded = true;
                 println!("Loaded Roblox avatar @{}: {} mesh groups.", avatar.username, groups);
-                camera_state_for_setup_placeholder();
             }
             Err(error) => {
                 eprintln!("Could not render Roblox avatar @{}: {error}. Using fallback R6.", avatar.username);
@@ -581,6 +581,7 @@ fn setup_game(
     }
 
     let camera_height = if avatar_loaded { 2.7 } else { 1.45 };
+    camera_state.target_height = camera_height;
     let camera_target = spawn + Vec3::Y * camera_height;
     commands.spawn((
         Camera3d::default(),
