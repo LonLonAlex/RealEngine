@@ -2,6 +2,8 @@ $ErrorActionPreference = "Stop"
 $engine = Join-Path $PSScriptRoot "..\engine"
 $editorPath = Join-Path $engine "src\editor\EditorApp.cpp"
 $playerPath = Join-Path $engine "src\player\PlayerMain.cpp"
+$importerPath = Join-Path $engine "src\core\RbxlxImporter.cpp"
+$characterPath = Join-Path $engine "src\engine\Character.cpp"
 
 if (-not (Test-Path $editorPath)) {
     throw "Engine submodule is missing. Run git submodule update --init --recursive."
@@ -16,6 +18,18 @@ function Replace-Once([string]$Path, [string]$Old, [string]$New, [string]$Descri
         throw "Cannot apply '$Description': upstream source no longer matches expected context in $Path."
     }
     $text = $text.Replace($Old, $New)
+    [System.IO.File]::WriteAllText($Path, $text, $utf8NoBom)
+}
+
+function Replace-Range([string]$Path, [string]$StartMarker, [string]$EndMarker,
+                       [string]$NewBlock, [string]$AlreadyMarker, [string]$Description) {
+    $text = [System.IO.File]::ReadAllText($Path)
+    if ($text.Contains($AlreadyMarker)) { return }
+    $start = $text.IndexOf($StartMarker, [System.StringComparison]::Ordinal)
+    if ($start -lt 0) { throw "Cannot find start of '$Description' in $Path." }
+    $finish = $text.IndexOf($EndMarker, $start, [System.StringComparison]::Ordinal)
+    if ($finish -lt 0) { throw "Cannot find end of '$Description' in $Path." }
+    $text = $text.Substring(0, $start) + $NewBlock + $text.Substring($finish)
     [System.IO.File]::WriteAllText($Path, $text, $utf8NoBom)
 }
 
