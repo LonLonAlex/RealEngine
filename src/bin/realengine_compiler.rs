@@ -412,6 +412,10 @@ fn build_package(path: &Path, api_key: Option<&str>, avatar_username: Option<&st
                 asset_id: id,
                 face: read_int(instance, "Face", 1),
                 tiled: class == "Texture",
+                studs_per_tile_u: read_float(instance, "StudsPerTileU", 2.0).max(0.01),
+                studs_per_tile_v: read_float(instance, "StudsPerTileV", 2.0).max(0.01),
+                color: read_color(instance, "Color3", [1.0, 1.0, 1.0, 1.0]),
+                transparency: read_float(instance, "Transparency", 0.0).clamp(0.0, 1.0),
             });
         }
     }
