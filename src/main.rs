@@ -5,7 +5,9 @@ use bevy::{
     window::PrimaryWindow,
 };
 use bevy_egui::{egui, EguiContexts, EguiPlugin};
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::render::mesh::Indices;
+use bevy::render::render_asset::RenderAssetUsages;
+use bevy::render::render_resource::{Extent3d, PrimitiveTopology, TextureDimension, TextureFormat};
 use mlua::{Lua, MultiValue, Value};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -34,6 +36,7 @@ fn main() {
         .init_resource::<DragState>()
         .init_resource::<ScriptWorkspace>()
         .init_resource::<TextureImportState>()
+        .init_resource::<PlayerRuntime>()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "RealEngine Studio".to_string(),
@@ -52,6 +55,9 @@ fn main() {
                 viewport_interaction,
                 editor_ui,
                 apply_texture_downloads,
+                apply_avatar_download,
+                player_controller,
+                animate_fallback_avatar,
                 simulate_scene,
                 draw_selection,
             )
@@ -149,6 +155,9 @@ struct EditorState {
     tool: TransformTool,
     snap_enabled: bool,
     script_panel_open: bool,
+    play_dialog_open: bool,
+    roblox_username: String,
+    roblox_api_key: String,
 }
 
 impl Default for EditorState {
@@ -163,6 +172,9 @@ impl Default for EditorState {
             tool: TransformTool::Select,
             snap_enabled: true,
             script_panel_open: false,
+            play_dialog_open: false,
+            roblox_username: String::new(),
+            roblox_api_key: String::new(),
         }
     }
 }
@@ -194,6 +206,49 @@ struct DragState {
     start_transform: Transform,
     grab_offset: Vec3,
     plane_y: f32,
+}
+
+
+#[derive(Component)]
+struct PlayerController;
+
+#[derive(Component)]
+struct FallbackAvatarPart;
+
+#[derive(Resource, Default)]
+struct PlayerRuntime {
+    receiver: Option<Mutex<Receiver<Result<DownloadedRobloxAvatar, String>>>>,
+    root: Option<Entity>,
+    velocity: Vec3,
+    grounded: bool,
+    walk_phase: f32,
+    moving: bool,
+    avatar_username: String,
+}
+
+struct DownloadedRobloxAvatar {
+    username: String,
+    user_id: u64,
+    obj: String,
+    mtl: String,
+    textures: HashMap<String, Vec<u8>>,
+    bounds_min: Vec3,
+    bounds_max: Vec3,
+}
+
+#[derive(Default)]
+struct ObjMeshGroup {
+    material_name: String,
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+}
+
+#[derive(Default, Clone)]
+struct ObjMaterialInfo {
+    diffuse: [f32; 3],
+    texture_hash: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -739,6 +794,694 @@ fn apply_texture_downloads(
     }
 }
 
+
+fn avatar_api_error(status: reqwest::StatusCode, body: &str) -> String {
+    format!(
+        "Roblox API вернул HTTP {}: {}",
+        status,
+        body.chars().take(220).collect::<String>()
+    )
+}
+
+fn download_limited_bytes(
+    response: reqwest::blocking::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    let mut limited = response.take(max_bytes as u64 + 1);
+    let mut bytes = Vec::new();
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("ошибка чтения ответа: {error}"))?;
+    if bytes.len() > max_bytes {
+        return Err(format!("файл превышает лимит {} МБ", max_bytes / 1024 / 1024));
+    }
+    Ok(bytes)
+}
+
+fn roblox_cdn_url(hash: &str) -> String {
+    let mut server = 31_u8;
+    for byte in hash.as_bytes().iter().take(38) {
+        server ^= *byte;
+    }
+    format!("https://t{}.rbxcdn.com/{}", server % 8, hash)
+}
+
+fn start_roblox_avatar_download(
+    username: String,
+    api_key: String,
+) -> Receiver<Result<DownloadedRobloxAvatar, String>> {
+    let (sender, receiver) = mpsc::channel();
+
+    thread::spawn(move || {
+        let result = (|| -> Result<DownloadedRobloxAvatar, String> {
+            let client = reqwest::blocking::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(45))
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) RealEngineStudio/0.5")
+                .build()
+                .map_err(|error| format!("Не удалось создать HTTP-клиент: {error}"))?;
+
+            // Resolve the exact account username first; display names are not unique.
+            let lookup_body = serde_json::json!({
+                "usernames": [username.trim()],
+                "excludeBannedUsers": true
+            });
+            let lookup_response = client
+                .post("https://users.roblox.com/v1/usernames/users")
+                .header("Content-Type", "application/json")
+                .body(lookup_body.to_string())
+                .send()
+                .map_err(|error| format!("Не удалось найти Roblox-пользователя: {error}"))?;
+
+            let lookup_status = lookup_response.status();
+            let lookup_text = lookup_response
+                .text()
+                .map_err(|error| format!("Не удалось прочитать ответ поиска пользователя: {error}"))?;
+            if !lookup_status.is_success() {
+                return Err(avatar_api_error(lookup_status, &lookup_text));
+            }
+
+            let lookup_json: serde_json::Value = serde_json::from_str(&lookup_text)
+                .map_err(|error| format!("Некорректный ответ поиска пользователя: {error}"))?;
+            let user = lookup_json
+                .get("data")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|items| items.first())
+                .ok_or_else(|| format!("Roblox-пользователь '{}' не найден", username.trim()))?;
+            let user_id = user
+                .get("id")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| String::from("Roblox не вернул числовой User ID"))?;
+            let canonical_username = user
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(username.trim())
+                .to_string();
+
+            // Roblox requires an Open Cloud key with thumbnails:read for avatar-3d.
+            let thumbnail_url = format!(
+                "https://thumbnails.roblox.com/v1/users/avatar-3d?userId={}",
+                user_id
+            );
+            let mut image_url = None;
+            let mut last_state = String::new();
+
+            for attempt in 0..8 {
+                let response = client
+                    .get(&thumbnail_url)
+                    .header("x-api-key", api_key.trim())
+                    .send()
+                    .map_err(|error| format!("Не удалось запросить 3D-аватар: {error}"))?;
+                let status = response.status();
+                let body = response
+                    .text()
+                    .map_err(|error| format!("Не удалось прочитать ответ Avatar 3D: {error}"))?;
+                if !status.is_success() {
+                    return Err(avatar_api_error(status, &body));
+                }
+
+                let json: serde_json::Value = serde_json::from_str(&body)
+                    .map_err(|error| format!("Некорректный ответ Avatar 3D: {error}"))?;
+                last_state = json
+                    .get("state")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Unknown")
+                    .to_string();
+                image_url = json
+                    .get("imageUrl")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+
+                if image_url.is_some() {
+                    break;
+                }
+                if attempt < 7 {
+                    thread::sleep(Duration::from_millis(900));
+                }
+            }
+
+            let image_url = image_url.ok_or_else(|| {
+                format!("Roblox пока не подготовил 3D-аватар (state: {last_state})")
+            })?;
+            if !image_url.starts_with("https://") {
+                return Err(String::from("Roblox вернул недопустимый URL модели"));
+            }
+
+            let metadata_response = client
+                .get(&image_url)
+                .send()
+                .map_err(|error| format!("Не удалось получить метаданные модели: {error}"))?;
+            let metadata_status = metadata_response.status();
+            let metadata_text = metadata_response
+                .text()
+                .map_err(|error| format!("Не удалось прочитать метаданные модели: {error}"))?;
+            if !metadata_status.is_success() {
+                return Err(avatar_api_error(metadata_status, &metadata_text));
+            }
+            let metadata: serde_json::Value = serde_json::from_str(&metadata_text)
+                .map_err(|error| format!("Некорректные метаданные 3D-аватара: {error}"))?;
+
+            let obj_hash = metadata
+                .get("obj")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| String::from("Roblox не вернул OBJ-модель"))?;
+            let mtl_hash = metadata
+                .get("mtl")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| String::from("Roblox не вернул MTL-материалы"))?;
+
+            let obj_response = client
+                .get(roblox_cdn_url(obj_hash))
+                .send()
+                .map_err(|error| format!("Не удалось скачать OBJ-модель: {error}"))?;
+            let obj_bytes = download_limited_bytes(obj_response, 48 * 1024 * 1024)?;
+            let obj = String::from_utf8(obj_bytes)
+                .map_err(|error| format!("Roblox OBJ не является UTF-8: {error}"))?;
+
+            let mtl_response = client
+                .get(roblox_cdn_url(mtl_hash))
+                .send()
+                .map_err(|error| format!("Не удалось скачать MTL-материалы: {error}"))?;
+            let mtl_bytes = download_limited_bytes(mtl_response, 4 * 1024 * 1024)?;
+            let mtl = String::from_utf8_lossy(&mtl_bytes).to_string();
+
+            let texture_hashes: Vec<String> = metadata
+                .get("textures")
+                .and_then(serde_json::Value::as_array)
+                .map(|items| {
+                    items.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut textures = HashMap::new();
+            for hash in texture_hashes.into_iter().take(32) {
+                let texture_url = roblox_cdn_url(&hash);
+                let response = client
+                    .get(&texture_url)
+                    .send()
+                    .map_err(|error| format!("Не удалось скачать текстуру {hash}: {error}"))?;
+                let bytes = download_limited_bytes(response, MAX_ROBLOX_ASSET_BYTES)?;
+                if image::load_from_memory(&bytes).is_ok() {
+                    textures.insert(hash, bytes);
+                }
+            }
+
+            let bounds_min = metadata
+                .get("aabb")
+                .and_then(|aabb| aabb.get("min"))
+                .map(|v| Vec3::new(
+                    v.get("x").and_then(serde_json::Value::as_f64).unwrap_or(0.0) as f32,
+                    v.get("y").and_then(serde_json::Value::as_f64).unwrap_or(0.0) as f32,
+                    v.get("z").and_then(serde_json::Value::as_f64).unwrap_or(0.0) as f32,
+                ))
+                .unwrap_or(Vec3::new(-1.0, 0.0, -1.0));
+            let bounds_max = metadata
+                .get("aabb")
+                .and_then(|aabb| aabb.get("max"))
+                .map(|v| Vec3::new(
+                    v.get("x").and_then(serde_json::Value::as_f64).unwrap_or(1.0) as f32,
+                    v.get("y").and_then(serde_json::Value::as_f64).unwrap_or(6.0) as f32,
+                    v.get("z").and_then(serde_json::Value::as_f64).unwrap_or(1.0) as f32,
+                ))
+                .unwrap_or(Vec3::new(1.0, 6.0, 1.0));
+
+            Ok(DownloadedRobloxAvatar {
+                username: canonical_username,
+                user_id,
+                obj,
+                mtl,
+                textures,
+                bounds_min,
+                bounds_max,
+            })
+        })();
+
+        let _ = sender.send(result);
+    });
+
+    receiver
+}
+
+fn obj_index(raw: &str, count: usize) -> Option<usize> {
+    let value = raw.parse::<i64>().ok()?;
+    if value > 0 {
+        usize::try_from(value - 1).ok().filter(|index| *index < count)
+    } else if value < 0 {
+        let index = count as i64 + value;
+        usize::try_from(index).ok().filter(|index| *index < count)
+    } else {
+        None
+    }
+}
+
+fn parse_obj_groups(
+    text: &str,
+    bounds_min: Vec3,
+    bounds_max: Vec3,
+) -> Vec<ObjMeshGroup> {
+    let mut source_positions = Vec::<Vec3>::new();
+    let mut source_normals = Vec::<Vec3>::new();
+    let mut source_uvs = Vec::<Vec2>::new();
+    let mut groups = Vec::<ObjMeshGroup>::new();
+    let mut group_indices = HashMap::<String, usize>::new();
+    let mut current_material = String::from("default");
+
+    let bounds_height = (bounds_max.y - bounds_min.y).abs().max(0.01);
+    let scale = 5.4 / bounds_height;
+    let center_x = (bounds_min.x + bounds_max.x) * 0.5;
+    let center_z = (bounds_min.z + bounds_max.z) * 0.5;
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        match fields.next().unwrap_or("") {
+            "v" => {
+                let values: Vec<f32> = fields.filter_map(|value| value.parse().ok()).collect();
+                if values.len() >= 3 {
+                    source_positions.push(Vec3::new(values[0], values[1], values[2]));
+                }
+            }
+            "vn" => {
+                let values: Vec<f32> = fields.filter_map(|value| value.parse().ok()).collect();
+                if values.len() >= 3 {
+                    source_normals.push(Vec3::new(values[0], values[1], values[2]));
+                }
+            }
+            "vt" => {
+                let values: Vec<f32> = fields.filter_map(|value| value.parse().ok()).collect();
+                if values.len() >= 2 {
+                    source_uvs.push(Vec2::new(values[0], 1.0 - values[1]));
+                }
+            }
+            "usemtl" => {
+                current_material = fields.next().unwrap_or("default").to_string();
+            }
+            "f" => {
+                let face: Vec<(usize, Option<usize>, Option<usize>)> = fields
+                    .filter_map(|vertex| {
+                        let mut parts = vertex.split('/');
+                        let position = obj_index(parts.next().unwrap_or(""), source_positions.len())?;
+                        let uv = parts.next().and_then(|value| {
+                            if value.is_empty() { None } else { obj_index(value, source_uvs.len()) }
+                        });
+                        let normal = parts.next().and_then(|value| {
+                            if value.is_empty() { None } else { obj_index(value, source_normals.len()) }
+                        });
+                        Some((position, uv, normal))
+                    })
+                    .collect();
+
+                if face.len() < 3 {
+                    continue;
+                }
+
+                let group_index = *group_indices.entry(current_material.clone()).or_insert_with(|| {
+                    groups.push(ObjMeshGroup {
+                        material_name: current_material.clone(),
+                        ..default()
+                    });
+                    groups.len() - 1
+                });
+
+                for triangle_index in 1..face.len() - 1 {
+                    let triangle = [face[0], face[triangle_index], face[triangle_index + 1]];
+                    let p0 = source_positions[triangle[0].0];
+                    let p1 = source_positions[triangle[1].0];
+                    let p2 = source_positions[triangle[2].0];
+                    let face_normal = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+
+                    let group = &mut groups[group_index];
+                    for (position_index, uv_index, normal_index) in triangle {
+                        let position = source_positions[position_index];
+                        let local = Vec3::new(
+                            (position.x - center_x) * scale,
+                            (position.y - bounds_min.y) * scale,
+                            (position.z - center_z) * scale,
+                        );
+                        group.positions.push(local.to_array());
+                        let normal = normal_index
+                            .and_then(|index| source_normals.get(index).copied())
+                            .unwrap_or(face_normal)
+                            .normalize_or_zero();
+                        group.normals.push(normal.to_array());
+                        group.uvs.push(
+                            uv_index
+                                .and_then(|index| source_uvs.get(index).copied())
+                                .unwrap_or(Vec2::ZERO)
+                                .to_array(),
+                        );
+                        group.indices.push(group.indices.len() as u32);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    groups.retain(|group| !group.positions.is_empty());
+    groups
+}
+
+fn parse_obj_materials(mtl: &str) -> HashMap<String, ObjMaterialInfo> {
+    let mut materials = HashMap::new();
+    let mut current = String::new();
+
+    for line in mtl.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        match fields.next().unwrap_or("") {
+            "newmtl" => {
+                current = fields.next().unwrap_or("default").to_string();
+                materials.entry(current.clone()).or_insert(ObjMaterialInfo {
+                    diffuse: [1.0, 1.0, 1.0],
+                    texture_hash: None,
+                });
+            }
+            "Kd" => {
+                if let Some(material) = materials.get_mut(&current) {
+                    let values: Vec<f32> = fields.filter_map(|value| value.parse().ok()).collect();
+                    if values.len() >= 3 {
+                        material.diffuse = [values[0], values[1], values[2]];
+                    }
+                }
+            }
+            "map_Kd" => {
+                if let Some(material) = materials.get_mut(&current) {
+                    let file = fields.last().unwrap_or("");
+                    material.texture_hash = Some(
+                        file.rsplit('/').next().unwrap_or(file).trim_matches('"').to_string()
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    materials
+}
+
+fn material_texture_bytes<'a>(
+    material: &ObjMaterialInfo,
+    textures: &'a HashMap<String, Vec<u8>>,
+) -> Option<&'a Vec<u8>> {
+    if let Some(reference) = material.texture_hash.as_deref() {
+        let reference = reference.trim_end_matches(".png")
+            .trim_end_matches(".jpg")
+            .trim_end_matches(".jpeg");
+        if let Some((_, bytes)) = textures.iter().find(|(hash, _)| {
+            hash == reference || hash.ends_with(reference) || reference.ends_with(hash)
+        }) {
+            return Some(bytes);
+        }
+    }
+    textures.values().next()
+}
+
+fn spawn_downloaded_avatar(
+    commands: &mut Commands,
+    root: Entity,
+    avatar: &DownloadedRobloxAvatar,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> Result<usize, String> {
+    let groups = parse_obj_groups(&avatar.obj, avatar.bounds_min, avatar.bounds_max);
+    if groups.is_empty() {
+        return Err(String::from("OBJ Roblox-аватара не содержит треугольников"));
+    }
+
+    let material_info = parse_obj_materials(&avatar.mtl);
+    let mut image_cache = HashMap::<String, Handle<Image>>::new();
+
+    for group in &groups {
+        let info = material_info.get(&group.material_name).cloned().unwrap_or_default();
+        let texture_handle = material_texture_bytes(&info, &avatar.textures)
+            .and_then(|bytes| {
+                let key = format!("{:x}", bytes.len()) + &group.material_name;
+                if let Some(handle) = image_cache.get(&key) {
+                    return Some(handle.clone());
+                }
+                let decoded = image::load_from_memory(bytes).ok()?;
+                let rgba = decoded.thumbnail(2048, 2048).to_rgba8();
+                let image = images.add(Image::new(
+                    Extent3d {
+                        width: rgba.width(),
+                        height: rgba.height(),
+                        depth_or_array_layers: 1,
+                    },
+                    TextureDimension::D2,
+                    rgba.into_raw(),
+                    TextureFormat::Rgba8UnormSrgb,
+                    default(),
+                ));
+                image_cache.insert(key, image.clone());
+                Some(image)
+            });
+
+        let material = materials.add(StandardMaterial {
+            base_color: Color::srgb(
+                info.diffuse[0].clamp(0.0, 1.0),
+                info.diffuse[1].clamp(0.0, 1.0),
+                info.diffuse[2].clamp(0.0, 1.0),
+            ),
+            base_color_texture: texture_handle,
+            perceptual_roughness: 0.82,
+            metallic: 0.0,
+            alpha_mode: AlphaMode::Opaque,
+            ..default()
+        });
+
+        let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_indices(Indices::U32(group.indices.clone()))
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, group.positions.clone())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, group.normals.clone())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, group.uvs.clone());
+        let child = commands
+            .spawn((
+                Mesh3d(meshes.add(mesh)),
+                MeshMaterial3d(material),
+                Transform::IDENTITY,
+                Name::new(format!("Roblox Avatar / {}", group.material_name)),
+            ))
+            .id();
+        commands.entity(child).set_parent(root);
+    }
+
+    Ok(groups.len())
+}
+
+fn spawn_runtime_fallback_avatar(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) -> Entity {
+    let root = commands
+        .spawn((
+            PlayerController,
+            Transform::from_xyz(0.0, 0.0, 0.0),
+            Name::new("Player"),
+        ))
+        .id();
+
+    let parts = [
+        ("Head", ObjectKind::Sphere, Vec3::new(0.0, 3.65, 0.0), Vec3::splat(0.46), [0.88, 0.66, 0.48, 1.0], LimbRole::Head),
+        ("Torso", ObjectKind::Block, Vec3::new(0.0, 2.35, 0.0), Vec3::new(0.72, 0.92, 0.42), [0.18, 0.43, 0.82, 1.0], LimbRole::Torso),
+        ("LeftArm", ObjectKind::Cylinder, Vec3::new(-0.88, 2.35, 0.0), Vec3::new(0.24, 0.78, 0.24), [0.88, 0.66, 0.48, 1.0], LimbRole::LeftArm),
+        ("RightArm", ObjectKind::Cylinder, Vec3::new(0.88, 2.35, 0.0), Vec3::new(0.24, 0.78, 0.24), [0.88, 0.66, 0.48, 1.0], LimbRole::RightArm),
+        ("LeftLeg", ObjectKind::Cylinder, Vec3::new(-0.34, 0.85, 0.0), Vec3::new(0.29, 0.82, 0.29), [0.12, 0.19, 0.32, 1.0], LimbRole::LeftLeg),
+        ("RightLeg", ObjectKind::Cylinder, Vec3::new(0.34, 0.85, 0.0), Vec3::new(0.29, 0.82, 0.29), [0.12, 0.19, 0.32, 1.0], LimbRole::RightLeg),
+    ];
+
+    for (name, kind, position, scale, color, role) in parts {
+        let rotation = Quat::IDENTITY;
+        let child = commands
+            .spawn((
+                Mesh3d(mesh_for_kind(kind, meshes)),
+                MeshMaterial3d(materials.add(material_for_color(color))),
+                Transform {
+                    translation: position,
+                    rotation,
+                    scale,
+                },
+                CharacterLimb {
+                    role,
+                    base_rotation: rotation,
+                },
+                FallbackAvatarPart,
+                Name::new(format!("Player_{name}")),
+            ))
+            .id();
+        commands.entity(child).set_parent(root);
+    }
+
+    root
+}
+
+fn apply_avatar_download(
+    mut commands: Commands,
+    mut runtime: ResMut<PlayerRuntime>,
+    mut state: ResMut<EditorState>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    placeholders: Query<Entity, With<FallbackAvatarPart>>,
+) {
+    let mut result = None;
+    if let Some(receiver) = runtime.receiver.as_ref() {
+        if let Ok(receiver) = receiver.lock() {
+            match receiver.try_recv() {
+                Ok(value) => result = Some(value),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    result = Some(Err(String::from("Загрузка Roblox-аватара оборвалась")));
+                }
+            }
+        }
+    }
+
+    let Some(result) = result else {
+        return;
+    };
+    runtime.receiver = None;
+
+    match result {
+        Ok(avatar) => {
+            let Some(root) = runtime.root else {
+                return;
+            };
+            for entity in &placeholders {
+                commands.entity(entity).despawn_recursive();
+            }
+
+            match spawn_downloaded_avatar(
+                &mut commands,
+                root,
+                &avatar,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            ) {
+                Ok(groups) => {
+                    runtime.avatar_username = avatar.username.clone();
+                    state.status = format!(
+                        "Загружен Roblox-аватар @{} (ID {}): {} частей OBJ и {} текстур. WASD — движение, Space — прыжок.",
+                        avatar.username,
+                        avatar.user_id,
+                        groups,
+                        avatar.textures.len()
+                    );
+                }
+                Err(error) => {
+                    state.status = format!("Не удалось собрать 3D-аватар: {error}. Оставлен тестовый персонаж.");
+                }
+            }
+        }
+        Err(error) => {
+            state.status = format!("Ошибка загрузки Roblox-аватара: {error}. Используется базовый персонаж.");
+        }
+    }
+}
+
+fn player_controller(
+    time: Res<Time>,
+    keyboard: Res<ButtonInput<KeyCode>>,
+    mut contexts: EguiContexts,
+    state: Res<EditorState>,
+    orbit: Res<OrbitCamera>,
+    mut runtime: ResMut<PlayerRuntime>,
+    mut players: Query<&mut Transform, With<PlayerController>>,
+) {
+    if !state.playing {
+        return;
+    }
+    let context = contexts.ctx_mut();
+    if context.wants_keyboard_input() {
+        return;
+    }
+
+    let Some(root) = runtime.root else {
+        return;
+    };
+    let Ok(mut transform) = players.get_mut(root) else {
+        return;
+    };
+
+    let dt = time.delta_secs().min(0.05);
+    let forward = Vec3::new(-orbit.yaw.cos(), 0.0, -orbit.yaw.sin());
+    let right = Vec3::new(orbit.yaw.sin(), 0.0, -orbit.yaw.cos());
+    let mut direction = Vec3::ZERO;
+
+    if keyboard.pressed(KeyCode::KeyW) { direction += forward; }
+    if keyboard.pressed(KeyCode::KeyS) { direction -= forward; }
+    if keyboard.pressed(KeyCode::KeyD) { direction += right; }
+    if keyboard.pressed(KeyCode::KeyA) { direction -= right; }
+
+    runtime.moving = direction.length_squared() > 0.001;
+    if runtime.moving {
+        direction = direction.normalize();
+        let speed = if keyboard.pressed(KeyCode::ShiftLeft) || keyboard.pressed(KeyCode::ShiftRight) {
+            10.5
+        } else {
+            6.5
+        };
+        transform.translation += direction * speed * dt;
+        transform.rotation = Quat::from_rotation_y(direction.x.atan2(direction.z));
+        runtime.walk_phase += dt * speed * 1.45;
+    }
+
+    if runtime.grounded && keyboard.just_pressed(KeyCode::Space) {
+        runtime.velocity.y = 8.5;
+        runtime.grounded = false;
+    }
+
+    runtime.velocity.y -= 24.0 * dt;
+    transform.translation.y += runtime.velocity.y * dt;
+
+    if transform.translation.y <= 0.0 {
+        transform.translation.y = 0.0;
+        runtime.velocity.y = 0.0;
+        runtime.grounded = true;
+    }
+}
+
+fn animate_fallback_avatar(
+    time: Res<Time>,
+    runtime: Res<PlayerRuntime>,
+    mut parts: Query<(&mut Transform, &CharacterLimb), With<FallbackAvatarPart>>,
+) {
+    if !runtime.moving {
+        for (mut transform, limb) in &mut parts {
+            transform.rotation = limb.base_rotation;
+        }
+        return;
+    }
+
+    let _elapsed = time.elapsed_secs();
+    let swing = runtime.walk_phase.sin() * 0.58;
+    for (mut transform, limb) in &mut parts {
+        let angle = match limb.role {
+            LimbRole::LeftArm => swing,
+            LimbRole::RightArm => -swing,
+            LimbRole::LeftLeg => -swing,
+            LimbRole::RightLeg => swing,
+            LimbRole::Torso | LimbRole::Head => 0.0,
+        };
+        transform.rotation = limb.base_rotation * Quat::from_rotation_x(angle);
+    }
+}
+
 fn read_part_transform(instance: &rbx_dom_weak::Instance) -> (Vec3, Quat) {
     let cframe = match instance.properties.get(&ustr("CFrame")) {
         Some(Variant::CFrame(value)) => Some(*value),
@@ -1188,6 +1931,7 @@ fn camera_controls(
     mut orbit: ResMut<OrbitCamera>,
     state: Res<EditorState>,
     objects: Query<&GlobalTransform>,
+    players: Query<&GlobalTransform, With<PlayerController>>,
     mut cameras: Query<&mut Transform, With<EditorCamera>>,
 ) {
     let context = contexts.ctx_mut();
@@ -1221,7 +1965,13 @@ fn camera_controls(
         }
     }
 
-    if !keyboard_over_ui {
+    if state.playing {
+        if let Some(player) = players.iter().next() {
+            orbit.focus = player.translation() + Vec3::Y * 2.45;
+        }
+    }
+
+    if !keyboard_over_ui && !state.playing {
         if keyboard.just_pressed(KeyCode::KeyF) {
             if let Some(entity) = state.selected {
                 if let Ok(global) = objects.get(entity) {
@@ -1332,6 +2082,11 @@ fn viewport_interaction(
     mut objects: Query<(Entity, &GlobalTransform, &mut Transform, &EditorObject)>,
 ) {
     let context = contexts.ctx_mut();
+    if state.playing {
+        drag.active = false;
+        drag.entity = None;
+        return;
+    }
     let pointer_over_ui = context.is_pointer_over_area();
     if !context.wants_keyboard_input() {
         if keyboard.just_pressed(KeyCode::Digit1) { state.tool = TransformTool::Select; }
@@ -1427,6 +2182,9 @@ fn draw_selection(
     state: Res<EditorState>,
     objects: Query<(&GlobalTransform, &EditorObject)>,
 ) {
+    if state.playing {
+        return;
+    }
     let Some(entity) = state.selected else { return; };
     let Ok((global, object)) = objects.get(entity) else { return; };
 
@@ -1479,6 +2237,7 @@ fn editor_ui(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut orbit: ResMut<OrbitCamera>,
     mut texture_import: ResMut<TextureImportState>,
+    mut player_runtime: ResMut<PlayerRuntime>,
 ) {
     let ctx = contexts.ctx_mut();
     let mut visuals = egui::Visuals::dark();
@@ -1504,6 +2263,7 @@ fn editor_ui(
     let mut delete_script = false;
     let mut run_script_source: Option<String> = None;
     let mut import_roblox_path: Option<PathBuf> = None;
+    let mut start_game_request: Option<(String, String)> = None;
 
     egui::TopBottomPanel::top("realengine_toolbar")
         .exact_height(72.0)
@@ -1545,12 +2305,20 @@ fn editor_ui(
                 ui.separator();
                 let play_label = if state.playing { "■ Стоп" } else { "▶ Играть" };
                 if ui.button(play_label).clicked() {
-                    state.playing = !state.playing;
-                    state.status = if state.playing {
-                        "Запущен тестовый режим. Процедурная анимация персонажа активна.".to_string()
+                    if state.playing {
+                        state.playing = false;
+                        state.play_dialog_open = false;
+                        if let Some(root) = player_runtime.root.take() {
+                            commands.entity(root).despawn_recursive();
+                        }
+                        player_runtime.receiver = None;
+                        player_runtime.velocity = Vec3::ZERO;
+                        player_runtime.grounded = false;
+                        player_runtime.moving = false;
+                        state.status = "Тестовый режим остановлен".to_string();
                     } else {
-                        "Тестовый режим остановлен".to_string()
-                    };
+                        state.play_dialog_open = true;
+                    }
                 }
             });
 
@@ -1828,10 +2596,87 @@ fn editor_ui(
                 ui.separator();
                 ui.label(format!("Объектов: {}", rows.len()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label("RealEngine Studio 0.4.1");
+                    ui.label("RealEngine Studio 0.5.0");
                 });
             });
         });
+
+
+    if state.play_dialog_open && !state.playing {
+        egui::Window::new("Запуск игры")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(430.0)
+            .show(ctx, |ui| {
+                ui.label("Введите точный Roblox username персонажа:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.roblox_username)
+                        .desired_width(390.0)
+                        .hint_text("Roblox username"),
+                );
+                ui.add_space(8.0);
+                ui.label("Open Cloud API key (нужен для 3D-модели, аксессуаров и текстур):");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.roblox_api_key)
+                        .desired_width(390.0)
+                        .password(true)
+                        .hint_text("API key — хранится только в памяти этой сессии"),
+                );
+                ui.hyperlink_to(
+                    "Создать API key в Roblox Creator Hub",
+                    "https://create.roblox.com/dashboard/credentials",
+                );
+                ui.small("В доступах ключа включи Thumbnails → Read. Не отправляй этот ключ никому и не добавляй его в GitHub.");
+                ui.separator();
+                ui.label("При запуске загрузится настоящий 3D-аватар Roblox: тело, надетые аксессуары и текстуры.");
+                ui.small("WASD — движение, Shift — бег, Space — прыжок. Встроенная анимация ходьбы работает в движке; исходные Roblox-анимации пока не переносятся из 3D-превью.");
+                ui.horizontal(|ui| {
+                    if ui.button("▶ Запустить").clicked() {
+                        start_game_request = Some((
+                            state.roblox_username.trim().to_string(),
+                            state.roblox_api_key.trim().to_string(),
+                        ));
+                    }
+                    if ui.button("Отмена").clicked() {
+                        state.play_dialog_open = false;
+                    }
+                });
+            });
+    }
+
+    if let Some((username, api_key)) = start_game_request {
+        state.play_dialog_open = false;
+        state.playing = true;
+        state.selected = None;
+        player_runtime.velocity = Vec3::ZERO;
+        player_runtime.grounded = true;
+        player_runtime.walk_phase = 0.0;
+        player_runtime.moving = false;
+        player_runtime.avatar_username.clear();
+
+        if let Some(old_root) = player_runtime.root.take() {
+            commands.entity(old_root).despawn_recursive();
+        }
+        let root = spawn_runtime_fallback_avatar(&mut commands, &mut meshes, &mut materials);
+        player_runtime.root = Some(root);
+
+        orbit.focus = Vec3::new(0.0, 2.5, 0.0);
+        orbit.distance = 12.0;
+        orbit.pitch = 0.18;
+
+        if username.is_empty() {
+            player_runtime.receiver = None;
+            state.status = "Запущен тестовый персонаж. Введи Roblox username, чтобы загрузить свой аватар.".to_string();
+        } else if api_key.is_empty() {
+            player_runtime.receiver = None;
+            state.status = "Для настоящего 3D-аватара нужен Open Cloud API key с Thumbnails / Read. Пока запущен базовый персонаж.".to_string();
+        } else {
+            state.status = format!("Ищу Roblox-пользователя @{} и загружаю его аватар...", username);
+            player_runtime.receiver = Some(Mutex::new(
+                start_roblox_avatar_download(username, api_key),
+            ));
+        }
+    }
 
     if new_script {
         let number = scripts.documents.len() + 1;
