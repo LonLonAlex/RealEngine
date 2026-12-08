@@ -58,7 +58,7 @@ Roblox ограничил неавторизованное скачивание 
 - Изображения ImageLabel/ImageButton, если ассет доступен для скачивания.
 - Нажатия TextButton/ImageButton и ввод в TextBox в базовом runtime UI.
 
-В собранной игре клавиша **F1** открывает настройки runtime: локальный ник игрока и дистанция камеры. Колесо мыши тоже меняет zoom, ПКМ + мышь вращает камеру. UIListLayout (вертикальный/горизонтальный список), UIPadding, UICorner и UIStroke переводятся в соответствующие runtime-настройки.
+При старте игры открывается стартовое окно с выбором отображаемого ника. Это локальное игровое имя, а не проверка Roblox-аккаунта и не загрузка его аватара. После запуска клавиша **F1** открывает настройки runtime: изменение ника, дистанция камеры и Luau output. Колесо мыши тоже меняет zoom, ПКМ + мышь вращает камеру. UIListLayout (вертикальный/горизонтальный список), UIPadding, UICorner и UIStroke переводятся в соответствующие runtime-настройки.
 
 **Пока не воспроизводятся один-в-один:** UIGridLayout, UIGradient, UIScale, точные Roblox-шрифты и RichText, сложные ScreenGui safe-area правила, адаптивное поведение каждого UI класса, сложные анимации интерфейса и Roblox GUI-события. Поворот GUI и часть свойств также пока не переносятся. UIListLayout поддерживает обычное вертикальное/горизонтальное расположение, но не все варианты Roblox sorting/wrapping. В таких случаях компилятор выводит предупреждения, а не утверждает, что интерфейс полностью совместим.
 
@@ -75,9 +75,14 @@ spawn_part("BridgeBlock", 0, 5, 10)
 
 -- Same helper is available through workspace:
 workspace.spawn_part("Platform", 4, 2, 0)
+
+-- Connect a button by its exact Roblox instance Name:
+on_button_click("StartButton", [[
+    print("Start button pressed")
+]])
 ```
 
-Это настоящий Luau runtime, но пока не полный Roblox API. `game:GetService`, `Players`, `RunService`, `RemoteEvent`, `DataStore`, `TweenService`, `Instance.new`, Roblox-сетевая репликация и все игровые классы/события ещё не эмулируются. Скрипты, которые используют эти API, нужно адаптировать. Ошибки исполнения показываются в **F1 → Luau output**.
+Это настоящий Luau runtime, но пока не полный Roblox API. `on_button_click` связывает обработчик Luau-кодом по имени TextButton/ImageButton; обработчик сейчас запускается в отдельном краткоживущем Luau-контексте и поддерживает `print`. `game:GetService`, `Players`, `RunService`, `RemoteEvent`, `DataStore`, `TweenService`, `Instance.new`, Roblox-сетевая репликация, `task.wait` и все игровые классы/события ещё не эмулируются. Скрипты, которые используют эти API, нужно адаптировать. Ошибки исполнения показываются в **F1 → Luau output**.
 
 ### Управление Game.exe
 
