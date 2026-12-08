@@ -46,9 +46,15 @@ type tokenResponse struct {
 
 type storedSession struct {
 	ClientID     string `json:"clientId"`
+	ClientSecret string `json:"clientSecret"`
 	AccessToken  string `json:"accessToken"`
 	RefreshToken string `json:"refreshToken"`
 	ExpiresAt    int64  `json:"expiresAt"`
+}
+
+type loginCredentials struct {
+	ClientID     string `json:"clientId"`
+	ClientSecret string `json:"clientSecret"`
 }
 
 type userInfo struct {
@@ -59,7 +65,7 @@ type userInfo struct {
 }
 
 func main() {
-	clientID := flag.String("client-id", "", "Roblox OAuth public client ID")
+	loginMode := flag.Bool("login", false, "start Roblox OAuth sign-in using credentials from stdin")
 	logout := flag.Bool("logout", false, "disconnect the Roblox account")
 	printToken := flag.Bool("token", false, "print a current access token for the asset converter")
 	flag.Parse()
@@ -86,13 +92,24 @@ func main() {
 		writeStatus(statusPath, status{State: "signed_out", Message: "Roblox account disconnected"})
 		return
 	}
-	if strings.TrimSpace(*clientID) == "" {
-		writeStatus(statusPath, status{State: "error", Message: "Enter the Roblox OAuth Client ID in Settings first."})
+	if !*loginMode {
+		writeStatus(statusPath, status{State: "error", Message: "Start sign-in from RBX2EXE Settings → Roblox."})
+		return
+	}
+	var credentials loginCredentials
+	if err := json.NewDecoder(io.LimitReader(os.Stdin, 64<<10)).Decode(&credentials); err != nil {
+		writeStatus(statusPath, status{State: "error", Message: "Could not read Roblox OAuth app credentials."})
+		return
+	}
+	credentials.ClientID = strings.TrimSpace(credentials.ClientID)
+	credentials.ClientSecret = strings.TrimSpace(credentials.ClientSecret)
+	if credentials.ClientID == "" || credentials.ClientSecret == "" {
+		writeStatus(statusPath, status{State: "error", Message: "Both Roblox OAuth Client ID and Client Secret are required."})
 		return
 	}
 
 	writeStatus(statusPath, status{State: "pending", Message: "Waiting for Roblox authorization in your browser."})
-	if err := login(*clientID, statusPath, accountPath); err != nil {
+	if err := login(credentials.ClientID, credentials.ClientSecret, statusPath, accountPath); err != nil {
 		writeStatus(statusPath, status{State: "error", Message: err.Error()})
 	}
 }
@@ -134,7 +151,7 @@ func writeStatus(path string, value status) {
 	}
 }
 
-func login(clientID, statusPath, accountPath string) error {
+func login(clientID, clientSecret, statusPath, accountPath string) error {
 	listener, err := net.Listen("tcp", "localhost:47231")
 	if err != nil {
 		return fmt.Errorf("cannot open the local Roblox sign-in callback (localhost:47231): %w", err)
@@ -234,6 +251,7 @@ func login(clientID, statusPath, accountPath string) error {
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
 	form.Set("client_id", clientID)
+	form.Set("client_secret", clientSecret)
 	form.Set("code", callback.code)
 	form.Set("redirect_uri", redirectURI)
 	form.Set("code_verifier", verifier)
@@ -259,7 +277,7 @@ func login(clientID, statusPath, accountPath string) error {
 		return errors.New("Roblox returned an invalid sign-in token response.")
 	}
 	if token.RefreshToken == "" {
-		return errors.New("Roblox did not return a refresh token. Check that the OAuth app is configured as a public PKCE client.")
+		return errors.New("Roblox did not return a refresh token. Check the OAuth app and its Client Secret.")
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, userInfoURL, nil)
@@ -288,8 +306,8 @@ func login(clientID, statusPath, accountPath string) error {
 	}
 
 	session := storedSession{
-		ClientID: clientID, AccessToken: token.AccessToken,
-		RefreshToken: token.RefreshToken,
+		ClientID: clientID, ClientSecret: clientSecret,
+		AccessToken: token.AccessToken, RefreshToken: token.RefreshToken,
 		ExpiresAt: time.Now().Add(time.Duration(token.ExpiresIn) * time.Second).Unix(),
 	}
 	if err := saveSession(session); err != nil {
@@ -326,13 +344,14 @@ func currentAccessToken() (string, error) {
 	if session.AccessToken != "" && time.Now().Unix() < session.ExpiresAt-60 {
 		return session.AccessToken, nil
 	}
-	if session.RefreshToken == "" || session.ClientID == "" {
+	if session.RefreshToken == "" || session.ClientID == "" || session.ClientSecret == "" {
 		return "", errors.New("Roblox session expired; sign in again from Settings → Roblox")
 	}
 
 	form := url.Values{}
 	form.Set("grant_type", "refresh_token")
 	form.Set("client_id", session.ClientID)
+	form.Set("client_secret", session.ClientSecret)
 	form.Set("refresh_token", session.RefreshToken)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
