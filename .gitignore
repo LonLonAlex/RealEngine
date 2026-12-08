@@ -1,5 +1,12 @@
-/target/
-*.rbxscene.json
+/build/
+/engine/build/
+/engine/_deps/
+/tools/rbxl-converter/RBX2RBXLX.exe
+*.ccsplace
 *.exe
 *.pdb
-.DS_Store
+*.ilk
+*.obj
+*.lib
+*.dll
+*.ini

@@ -1,0 +1,4 @@
+[submodule "engine"]
+	path = engine
+	url = https://github.com/fak3Conde/CondeCodeStudio.git
+	branch = main

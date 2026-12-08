@@ -1,4 +1,4 @@
-name: RBX2EXE Windows Build
+name: RBX2EXE Windows Engine Build
 
 on:
   push:
@@ -13,22 +13,72 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - name: Checkout
+      - name: Checkout including the engine source
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
-      - name: Install stable Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22.x"
+          cache-dependency-path: tools/rbxl-converter/go.mod
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+      - name: Apply RBX2EXE engine integration
+        shell: pwsh
+        run: ./scripts/patch-upstream.ps1
 
-      - name: Build release executable
-        run: cargo build --release
+      - name: Build binary RBXL converter
+        shell: pwsh
+        working-directory: tools/rbxl-converter
+        run: |
+          New-Item -ItemType Directory -Force "../../build/bin/Release" | Out-Null
+          go build -trimpath -ldflags="-s -w" -o "../../build/bin/Release/RBX2RBXLX.exe" .
 
-      - name: Upload RBX2EXE
+      - name: Configure C++ engine
+        run: cmake -S . -B build -A x64
+
+      - name: Build compiler, player and tests
+        run: >
+          cmake --build build --config Release --parallel 2
+          --target CondeCodeStudio CondeCodePlayer
+          ccs_tests ccs_luau_tests ccs_rbxlx_tests ccs_character_tests
+          ccs_api_tests ccs_physics_tests ccs_play_tests
+
+      - name: Test Luau VM
+        working-directory: build/bin/Release
+        run: .\ccs_luau_tests.exe
+
+      - name: Test Roblox XML importer
+        working-directory: build/bin/Release
+        run: .\ccs_rbxlx_tests.exe
+
+      - name: Test character controller
+        working-directory: build/bin/Release
+        run: .\ccs_character_tests.exe
+
+      - name: Test Roblox API
+        working-directory: build/bin/Release
+        run: .\ccs_api_tests.exe
+
+      - name: Test physics
+        working-directory: build/bin/Release
+        run: .\ccs_physics_tests.exe
+
+      - name: Test Play and Stop
+        working-directory: build/bin/Release
+        run: .\ccs_play_tests.exe
+
+      - name: Test engine core
+        run: .\build\bin\Release\ccs_tests.exe .\engine\sample_place.ccsplace
+
+      - name: Upload Windows compiler and runtime
         uses: actions/upload-artifact@v4
         with:
-          name: RBX2EXE-Windows
-          path: target/release/RBX2EXE.exe
+          name: RBX2EXE-Cpp-Luau-Windows
+          path: |
+            build/bin/Release/RBX2EXE.exe
+            build/bin/Release/CondeCodePlayer.exe
+            build/bin/Release/RBX2RBXLX.exe
           if-no-files-found: error
           retention-days: 30
