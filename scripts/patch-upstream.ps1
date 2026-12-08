@@ -215,4 +215,89 @@ if (Test-Path $playerPath) {
     [System.IO.File]::WriteAllText($playerPath, $playerText, $utf8NoBom)
 }
 
+
+
+# Preserve Roblox Content values instead of silently dropping them. This is
+# essential for Decal/Texture/Image/Mesh asset references. Cloud IDs remain
+# references until an authorized offline asset-pack step is run.
+$oldStringValue = @'
+    if (!std::strcmp(type, "string") || !std::strcmp(type, "ProtectedString") ||
+        !std::strcmp(type, "BinaryString")) {
+        if (pd.type == PropType::String)
+            return Variant(std::string(node.text().as_string()));
+        return Variant();
+    }
+'@
+$newStringValue = @'
+    if (!std::strcmp(type, "string") || !std::strcmp(type, "ProtectedString") ||
+        !std::strcmp(type, "BinaryString")) {
+        if (pd.type == PropType::String)
+            return Variant(std::string(node.text().as_string()));
+        return Variant();
+    }
+    if (!std::strcmp(type, "Content")) {
+        pugi::xml_node url = node.child("url");
+        std::string value = url ? url.text().as_string()
+                                : node.text().as_string();
+        if (pd.type == PropType::String) {
+            if (value.rfind("rbxassetid://", 0) == 0 ||
+                value.rfind("https://", 0) == 0) {
+                ctx.Warn("Roblox cloud asset references were preserved but not downloaded. "
+                         "Add authorized local files under Assets/ before offline export.");
+            }
+            return Variant(value);
+        }
+        return Variant();
+    }
+'@
+Replace-Once $importerPath $oldStringValue $newStringValue "Roblox Content value parsing"
+
+$oldMap = @'
+        {"UIListLayout", {"UIListLayout", nullptr}},
+        // Approximations:
+        {"MeshPart", {"Part", "Block"}},
+        {"UnionOperation", {"Part", "Block"}},
+        {"Seat", {"Part", "Block"}},
+'@
+$newMap = @'
+        {"UIListLayout", {"UIListLayout", nullptr}},
+        {"Decal", {"Decal", nullptr}},
+        {"Texture", {"Decal", nullptr}},
+        {"MeshPart", {"MeshPart", nullptr}},
+        {"UnionOperation", {"UnionOperation", nullptr}},
+        // Seats still use the standard Part implementation in this runtime.
+        {"Seat", {"Part", "Block"}},
+'@
+Replace-Once $importerPath $oldMap $newMap "Roblox Decal, Texture, MeshPart and Union mappings"
+
+$oldMapWarning = @'
+            if (cls == "MeshPart" || cls == "UnionOperation")
+                ctx.Warn(cls + std::string(" imported as plain Part (mesh "
+                                           "geometry unsupported)"));
+'@
+$newMapWarning = @'
+            if (cls == "MeshPart")
+                ctx.Warn("MeshPart imported as a real MeshPart instance; custom mesh geometry "
+                         "still requires a locally available mesh file in project Assets/.");
+            if (cls == "Texture")
+                ctx.Warn("Texture objects are approximated as Decals; tiling parameters "
+                         "are not fully emulated yet.");
+'@
+Replace-Once $importerPath $oldMapWarning $newMapWarning "Roblox class import warnings"
+
+$oldPropMap = @'
+    if (name == "Color3uint8")
+        return "Color";
+'@
+$newPropMap = @'
+    if (name == "Color3uint8")
+        return "Color";
+    if (name == "TextureID")
+        return "TextureId";
+'@
+Replace-Once $importerPath $oldPropMap $newPropMap "Roblox texture property name mapping"
+
+# Keep a sibling Assets/ folder associated with the imported Roblox place so
+# any locally supplied textures and meshes are included in standalone export.
+
 Write-Host "RBX2EXE integration patches applied."
