@@ -42,7 +42,7 @@ try {
 
     Write-Host ""
     Write-Host "Roblox asset downloads need an Open Cloud key with legacy-asset:manage and access to the assets."
-    Write-Host "For a 3D avatar, also enable Thumbnails: Read on the same key."
+    Write-Host "For a 3D avatar, also enable thumbnail:read (Thumbnails → Read) on the same key."
     Write-Host "Paste the key below. Input is hidden and the key is not written to the project or EXE."
     $secureKey = Read-Host "Roblox Open Cloud API key (press Enter to skip avatar and texture downloads)" -AsSecureString
     $pointer = [IntPtr]::Zero
