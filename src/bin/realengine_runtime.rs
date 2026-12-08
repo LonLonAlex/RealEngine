@@ -8,7 +8,8 @@ use bevy::{
     prelude::*,
     render::mesh::Indices,
     render::render_asset::RenderAssetUsages,
-    render::render_resource::{Extent3d, PrimitiveTopology, TextureDimension, TextureFormat},
+    render::render_resource::{AddressMode, Extent3d, PrimitiveTopology, TextureDimension, TextureFormat},
+    render::texture::{ImagePlugin, ImageSamplerDescriptor},
 };
 use bevy_egui::{egui, EguiContexts, EguiPlugin};
 use game_format::{GameAvatar, GamePackage, GeometryKind};
@@ -1407,15 +1408,25 @@ fn main() {
         .init_resource::<RuntimeTextureHandles>()
         .init_resource::<RuntimeScriptCallbacks>()
         .init_resource::<RuntimeScriptLog>()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title,
-                resolution: (1280.0_f32, 720.0_f32).into(),
-                resizable: true,
-                ..default()
-            }),
-            ..default()
-        }))
+        .add_plugins(
+            DefaultPlugins
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title,
+                        resolution: (1280.0_f32, 720.0_f32).into(),
+                        resizable: true,
+                        ..default()
+                    }),
+                    ..default()
+                })
+                .set(ImagePlugin {
+                    default_sampler: ImageSamplerDescriptor {
+                        address_mode_u: AddressMode::Repeat,
+                        address_mode_v: AddressMode::Repeat,
+                        ..ImageSamplerDescriptor::linear()
+                    },
+                }),
+        )
         .add_plugins(EguiPlugin)
         .add_systems(Startup, (setup_game, execute_luau_scripts).chain())
         .add_systems(Update, (player_input, animate_player, game_gui).chain())
