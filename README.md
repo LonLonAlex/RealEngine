@@ -29,6 +29,22 @@ third-party notices.
 The binary converter uses the open-source github.com/robloxapi/rbxfile parser.
 It does not execute Roblox code during conversion.
 
+### Roblox cloud textures and images
+
+Roblox places usually store image and texture content as cloud asset IDs rather
+than embedding the image bytes in the place file. To download supported assets
+that your Roblox account or API key is allowed to access, create a Roblox Open
+Cloud API key with the **legacy-asset:manage** permission, then set the key as a
+Windows user environment variable before launching RBX2EXE:
+
+    [Environment]::SetEnvironmentVariable("RBX2EXE_ROBLOX_API_KEY", "YOUR_KEY", "User")
+
+Close and restart RBX2EXE after setting it. The converter reads the key from its
+environment and reports downloaded or unavailable assets in the Output panel.
+Never paste the API key into the repository or send it in chat. Assets that the
+key cannot access, and Roblox classes or mesh formats not yet implemented by
+the renderer, still require separate support.
+
 ## Important compatibility limits
 
 This is a real Luau-based runtime, but it is not the proprietary Roblox Engine.
