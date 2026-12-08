@@ -3,15 +3,18 @@ mod game_format;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use bevy::{
+    input::mouse::{MouseMotion, MouseWheel},
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 use bevy_egui::{egui, EguiContexts, EguiPlugin};
 use game_format::{GamePackage, GeometryKind};
+use mlua::{Lua, MultiValue, Value};
 use std::{
     collections::HashMap,
     fs::File,
     io::{Read, Seek, SeekFrom},
+    sync::{Arc, Mutex},
 };
 
 const GAME_FOOTER: &[u8; 8] = b"REXGAME1";
@@ -19,15 +22,60 @@ const GAME_FOOTER: &[u8; 8] = b"REXGAME1";
 #[derive(Component)]
 struct RuntimePlayer;
 
-#[derive(Resource, Default)]
-struct RuntimePlayerState {
-    velocity: Vec3,
+#[derive(Component, Clone, Copy)]
+struct RuntimeLimb {
+    role: u8,
+    base_rotation: Quat,
 }
 
 #[derive(Resource, Default)]
+struct RuntimePlayerState {
+    velocity: Vec3,
+    grounded: bool,
+    walk_phase: f32,
+    moving: bool,
+}
+
+#[derive(Resource)]
+struct RuntimeCameraState {
+    yaw: f32,
+    pitch: f32,
+    distance: f32,
+}
+impl Default for RuntimeCameraState {
+    fn default() -> Self {
+        Self { yaw: 0.0, pitch: 0.28, distance: 18.0 }
+    }
+}
+
+#[derive(Resource, Default)]
+struct RuntimeTextureHandles(HashMap<String, Handle<Image>>);
+
+#[derive(Resource)]
 struct RuntimeUiState {
+    nickname: String,
+    show_settings: bool,
     text_inputs: HashMap<usize, String>,
     last_action: String,
+}
+impl Default for RuntimeUiState {
+    fn default() -> Self {
+        Self {
+            nickname: "Player".to_string(),
+            show_settings: false,
+            text_inputs: HashMap::new(),
+            last_action: String::new(),
+        }
+    }
+}
+
+#[derive(Resource, Default)]
+struct RuntimeScriptLog {
+    lines: Vec<String>,
+}
+
+enum RuntimeScriptCommand {
+    SpawnPart { name: String, position: Vec3 },
 }
 
 fn read_embedded_package() -> Result<GamePackage, String> {
@@ -60,8 +108,8 @@ fn read_embedded_package() -> Result<GamePackage, String> {
 
     let package: GamePackage = serde_json::from_slice(&payload)
         .map_err(|e| format!("Game package is corrupted or unsupported: {e}"))?;
-    if package.format_version != 1 {
-        return Err(format!("Unsupported game package version: {}", package.format_version));
+    if package.format_version != 2 {
+        return Err(format!("Unsupported game package version: {}. Rebuild this game with the latest compiler.", package.format_version));
     }
     Ok(package)
 }
@@ -74,12 +122,25 @@ fn mesh_for_kind(kind: GeometryKind, meshes: &mut Assets<Mesh>) -> Handle<Mesh> 
     }
 }
 
+fn face_transform(face: i32) -> Transform {
+    let (translation, rotation) = match face {
+        0 => (Vec3::new(1.006, 0.0, 0.0), Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2)), // Right
+        2 => (Vec3::new(0.0, 0.0, 1.006), Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)), // Back
+        3 => (Vec3::new(-1.006, 0.0, 0.0), Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)), // Left
+        4 => (Vec3::new(0.0, 0.0, -1.006), Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)), // Front
+        5 => (Vec3::new(0.0, -1.006, 0.0), Quat::from_rotation_x(std::f32::consts::PI)), // Bottom
+        _ => (Vec3::new(0.0, 1.006, 0.0), Quat::IDENTITY), // Top
+    };
+    Transform { translation, rotation, scale: Vec3::splat(1.002) }
+}
+
 fn setup_game(
     mut commands: Commands,
     package: Res<GamePackage>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    mut texture_handles: ResMut<RuntimeTextureHandles>,
 ) {
     commands.spawn((
         DirectionalLight {
@@ -102,14 +163,10 @@ fn setup_game(
         Name::new("Runtime fallback ground"),
     ));
 
-    let mut texture_handles = HashMap::<String, Handle<Image>>::new();
+    // Decode every image once and share its GPU handle between all materials and GUI elements.
     for (asset_id, encoded) in &package.embedded_textures {
-        let Ok(bytes) = BASE64.decode(encoded) else {
-            continue;
-        };
-        let Ok(decoded) = image::load_from_memory(&bytes) else {
-            continue;
-        };
+        let Ok(bytes) = BASE64.decode(encoded) else { continue; };
+        let Ok(decoded) = image::load_from_memory(&bytes) else { continue; };
         let rgba = decoded.thumbnail(2048, 2048).to_rgba8();
         let texture = images.add(Image::new(
             Extent3d {
@@ -122,11 +179,12 @@ fn setup_game(
             TextureFormat::Rgba8UnormSrgb,
             default(),
         ));
-        texture_handles.insert(asset_id.clone(), texture);
+        texture_handles.0.insert(asset_id.clone(), texture);
     }
 
     let mut mesh_cache = HashMap::<u8, Handle<Mesh>>::new();
     let mut material_cache = HashMap::<([u8; 4], Option<String>), Handle<StandardMaterial>>::new();
+    let decal_mesh = meshes.add(Plane3d::default().mesh().size(2.0, 2.0));
 
     for object in &package.objects {
         let geometry_key = match object.geometry {
@@ -154,10 +212,11 @@ fn setup_game(
                 ),
                 perceptual_roughness: 0.72,
                 metallic: 0.0,
+                alpha_mode: if object.transparency > 0.0 { AlphaMode::Blend } else { AlphaMode::Opaque },
                 ..default()
             };
             if let Some(asset_id) = texture_key.as_ref() {
-                if let Some(texture) = texture_handles.get(asset_id) {
+                if let Some(texture) = texture_handles.0.get(asset_id) {
                     material.base_color_texture = Some(texture.clone());
                 }
             }
@@ -166,7 +225,7 @@ fn setup_game(
             handle
         };
 
-        commands.spawn((
+        let entity = commands.spawn((
             Mesh3d(mesh),
             MeshMaterial3d(material),
             Transform {
@@ -175,167 +234,477 @@ fn setup_game(
                 scale: Vec3::from_array(object.half_size),
             },
             Name::new(object.name.clone()),
-        ));
+        )).id();
+
+        for face_texture in &object.face_textures {
+            if let Some(texture) = texture_handles.0.get(&face_texture.asset_id) {
+                let decal_material = materials.add(StandardMaterial {
+                    base_color: Color::WHITE,
+                    base_color_texture: Some(texture.clone()),
+                    alpha_mode: AlphaMode::Blend,
+                    unlit: true,
+                    cull_mode: None,
+                    ..default()
+                });
+                let decal = commands.spawn((
+                    Mesh3d(decal_mesh.clone()),
+                    MeshMaterial3d(decal_material),
+                    face_transform(face_texture.face),
+                    Name::new(format!("Texture {} / {}", object.name, face_texture.asset_id)),
+                )).id();
+                commands.entity(entity).add_child(decal);
+            }
+        }
     }
 
     let spawn = package.objects.iter()
         .find(|object| object.spawn_location)
-        .map(|object| Vec3::from_array(object.position) + Vec3::Y * 0.2)
-        .unwrap_or(Vec3::new(0.0, 0.2, 0.0));
+        .map(|object| Vec3::from_array(object.position) + Vec3::Y * 0.25)
+        .unwrap_or(Vec3::new(0.0, 0.25, 0.0));
 
+    // Basic articulated fallback R6 body. It is always present, so the player is not invisible.
     let player = commands.spawn((
         RuntimePlayer,
         Transform::from_translation(spawn),
         Name::new("Player"),
     )).id();
 
-    let body_material = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.16, 0.42, 0.82),
-        ..default()
-    });
-    let skin_material = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.88, 0.68, 0.52),
-        ..default()
-    });
+    let limb_specs = [
+        (0u8, Vec3::new(0.0, 1.55, 0.0), Vec3::new(0.72, 0.88, 0.40), [0.16, 0.42, 0.82, 1.0], false),
+        (1u8, Vec3::new(0.0, 2.48, 0.0), Vec3::splat(0.38), [0.88, 0.68, 0.52, 1.0], true),
+        (2u8, Vec3::new(-0.55, 1.55, 0.0), Vec3::new(0.25, 0.82, 0.25), [0.88, 0.68, 0.52, 1.0], false),
+        (3u8, Vec3::new(0.55, 1.55, 0.0), Vec3::new(0.25, 0.82, 0.25), [0.88, 0.68, 0.52, 1.0], false),
+        (4u8, Vec3::new(-0.22, 0.55, 0.0), Vec3::new(0.29, 0.70, 0.29), [0.12, 0.18, 0.30, 1.0], false),
+        (5u8, Vec3::new(0.22, 0.55, 0.0), Vec3::new(0.29, 0.70, 0.29), [0.12, 0.18, 0.30, 1.0], false),
+    ];
 
-    let body = commands.spawn((
-        Mesh3d(meshes.add(Cylinder::new(0.42, 1.15))),
-        MeshMaterial3d(body_material),
-        Transform::from_xyz(0.0, 0.88, 0.0),
-        Name::new("Player Body"),
-    )).id();
-    commands.entity(player).add_child(body);
+    for (role, position, size, color, is_head) in limb_specs {
+        let mesh = if is_head {
+            meshes.add(Sphere::new(1.0).mesh().uv(24, 16))
+        } else {
+            meshes.add(Cuboid::new(2.0, 2.0, 2.0))
+        };
+        let material = materials.add(StandardMaterial { base_color: Color::srgb(color[0], color[1], color[2]), ..default() });
+        let limb = commands.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(material),
+            Transform { translation: position, rotation: Quat::IDENTITY, scale: if is_head { size } else { size * 0.5 } },
+            RuntimeLimb { role, base_rotation: Quat::IDENTITY },
+            Name::new(format!("Player limb {role}")),
+        )).id();
+        commands.entity(player).add_child(limb);
+    }
 
-    let head = commands.spawn((
-        Mesh3d(meshes.add(Sphere::new(0.34).mesh().uv(24, 16))),
-        MeshMaterial3d(skin_material),
-        Transform::from_xyz(0.0, 1.68, 0.0),
-        Name::new("Player Head"),
-    )).id();
-    commands.entity(player).add_child(head);
-
+    let camera_target = spawn + Vec3::Y * 1.35;
     commands.spawn((
         Camera3d::default(),
-        Transform::from_xyz(spawn.x + 12.0, spawn.y + 9.0, spawn.z + 15.0)
-            .looking_at(spawn + Vec3::Y, Vec3::Y),
+        Transform::from_translation(camera_target + Vec3::new(0.0, 7.0, 18.0))
+            .looking_at(camera_target, Vec3::Y),
     ));
+}
+
+fn execute_luau_scripts(
+    mut commands: Commands,
+    package: Res<GamePackage>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut log: ResMut<RuntimeScriptLog>,
+) {
+    if package.scripts.is_empty() {
+        return;
+    }
+
+    let queue = Arc::new(Mutex::new(Vec::<RuntimeScriptCommand>::new()));
+    let lua = Lua::new();
+
+    let setup: Result<(), mlua::Error> = (|| {
+        let output = Arc::new(Mutex::new(Vec::<String>::new()));
+        let print_target = Arc::clone(&output);
+        let print_fn = lua.create_function(move |_, values: MultiValue| {
+            let line = values.iter().map(|value| match value {
+                Value::String(text) => text.to_string_lossy().to_string(),
+                Value::Nil => "nil".to_string(),
+                other => format!("{other:?}"),
+            }).collect::<Vec<_>>().join("\t");
+            if let Ok(mut lines) = print_target.lock() { lines.push(line); }
+            Ok(())
+        })?;
+        lua.globals().set("print", print_fn)?;
+
+        let warn_target = Arc::clone(&output);
+        let warn_fn = lua.create_function(move |_, text: String| {
+            if let Ok(mut lines) = warn_target.lock() { lines.push(format!("WARN: {text}")); }
+            Ok(())
+        })?;
+        lua.globals().set("warn", warn_fn)?;
+
+        let spawn_queue = Arc::clone(&queue);
+        let spawn_part = lua.create_function(move |_, (name, x, y, z): (String, f64, f64, f64)| {
+            if let Ok(mut items) = spawn_queue.lock() {
+                items.push(RuntimeScriptCommand::SpawnPart {
+                    name,
+                    position: Vec3::new(x as f32, y as f32, z as f32),
+                });
+            }
+            Ok(())
+        })?;
+        lua.globals().set("spawn_part", spawn_part.clone())?;
+        let workspace = lua.create_table()?;
+        workspace.set("spawn_part", spawn_part)?;
+        lua.globals().set("workspace", workspace)?;
+
+        let task = lua.create_table()?;
+        task.set("wait", lua.create_function(|_, seconds: Option<f64>| Ok(seconds.unwrap_or(0.0)))?)?;
+        task.set("spawn", lua.create_function(|_, function: mlua::Function| function.call::<()>(()))?)?;
+        lua.globals().set("task", task)?;
+
+        for script in package.scripts.iter().filter(|script| script.class_name != "ModuleScript") {
+            match lua.load(&script.source).set_name(&script.name).exec() {
+                Ok(()) => log.lines.push(format!("✓ Luau: {} ({})", script.name, script.class_name)),
+                Err(error) => log.lines.push(format!("✕ Luau: {} — {error}", script.name)),
+            }
+        }
+
+        if let Ok(lines) = output.lock() {
+            for line in lines.iter() { log.lines.push(format!("> {line}")); }
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = setup {
+        log.lines.push(format!("Luau runtime initialization failed: {error}"));
+    }
+
+    if let Ok(mut pending) = queue.lock() {
+        for command in std::mem::take(&mut *pending) {
+            match command {
+                RuntimeScriptCommand::SpawnPart { name, position } => {
+                    let material = materials.add(StandardMaterial {
+                        base_color: Color::srgb(0.25, 0.62, 0.9),
+                        ..default()
+                    });
+                    commands.spawn((
+                        Mesh3d(meshes.add(Cuboid::new(2.0, 2.0, 2.0))),
+                        MeshMaterial3d(material),
+                        Transform::from_translation(position),
+                        Name::new(name),
+                    ));
+                }
+            }
+        }
+    }
+
+    if package.scripts.iter().any(|script| script.class_name == "ModuleScript") {
+        log.lines.push("ModuleScript files are embedded but are not executed automatically; require()/Roblox module resolution is not implemented.".to_string());
+    }
+    if log.lines.len() > 80 {
+        let excess = log.lines.len() - 80;
+        log.lines.drain(0..excess);
+    }
 }
 
 fn player_input(
     time: Res<Time>,
     keyboard: Res<ButtonInput<KeyCode>>,
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    mut mouse_motion: EventReader<MouseMotion>,
+    mut mouse_wheel: EventReader<MouseWheel>,
+    mut contexts: EguiContexts,
     mut player_state: ResMut<RuntimePlayerState>,
+    mut camera_state: ResMut<RuntimeCameraState>,
     mut players: Query<&mut Transform, With<RuntimePlayer>>,
     mut cameras: Query<&mut Transform, (With<Camera3d>, Without<RuntimePlayer>)>,
 ) {
-    let Some(mut player) = players.iter_mut().next() else {
-        return;
-    };
-    let dt = time.delta_secs().min(0.05);
-    let mut direction = Vec3::ZERO;
-    if keyboard.pressed(KeyCode::KeyW) { direction.z -= 1.0; }
-    if keyboard.pressed(KeyCode::KeyS) { direction.z += 1.0; }
-    if keyboard.pressed(KeyCode::KeyA) { direction.x -= 1.0; }
-    if keyboard.pressed(KeyCode::KeyD) { direction.x += 1.0; }
-    if direction.length_squared() > 0.001 {
-        direction = direction.normalize();
-        let speed = if keyboard.pressed(KeyCode::ShiftLeft) || keyboard.pressed(KeyCode::ShiftRight) {
-            10.5
-        } else {
-            6.5
-        };
-        player.translation += direction * speed * dt;
-        player.rotation = Quat::from_rotation_y(direction.x.atan2(direction.z));
+    let ctx = contexts.ctx_mut();
+    let pointer_over_ui = ctx.is_pointer_over_area();
+    let keyboard_over_ui = ctx.wants_keyboard_input();
+
+    let mut mouse_delta = Vec2::ZERO;
+    for event in mouse_motion.read() { mouse_delta += event.delta; }
+    if mouse_buttons.pressed(MouseButton::Right) && !pointer_over_ui {
+        camera_state.yaw -= mouse_delta.x * 0.005;
+        camera_state.pitch = (camera_state.pitch + mouse_delta.y * 0.005).clamp(-0.20, 1.15);
+    }
+    for event in mouse_wheel.read() {
+        if !pointer_over_ui {
+            camera_state.distance = (camera_state.distance * (-event.y * 0.12).exp()).clamp(3.0, 75.0);
+        }
     }
 
-    if player.translation.y <= 0.2 && player_state.velocity.y < 0.0 {
-        player.translation.y = 0.2;
-        player_state.velocity.y = 0.0;
+    let Some(mut player) = players.iter_mut().next() else { return; };
+    let dt = time.delta_secs().min(0.05);
+
+    if !keyboard_over_ui {
+        let forward = Vec3::new(-camera_state.yaw.sin(), 0.0, -camera_state.yaw.cos());
+        let right = Vec3::new(camera_state.yaw.cos(), 0.0, -camera_state.yaw.sin());
+        let mut direction = Vec3::ZERO;
+        if keyboard.pressed(KeyCode::KeyW) { direction += forward; }
+        if keyboard.pressed(KeyCode::KeyS) { direction -= forward; }
+        if keyboard.pressed(KeyCode::KeyD) { direction += right; }
+        if keyboard.pressed(KeyCode::KeyA) { direction -= right; }
+
+        player_state.moving = direction.length_squared() > 0.001;
+        if player_state.moving {
+            direction = direction.normalize();
+            let speed = if keyboard.pressed(KeyCode::ShiftLeft) || keyboard.pressed(KeyCode::ShiftRight) { 10.5 } else { 6.5 };
+            player.translation += direction * speed * dt;
+            player.rotation = Quat::from_rotation_y(direction.x.atan2(direction.z));
+            player_state.walk_phase += dt * speed * 1.45;
+        }
+
+        if keyboard.just_pressed(KeyCode::Space) && player_state.grounded {
+            player_state.velocity.y = 8.0;
+            player_state.grounded = false;
+        }
     }
-    if keyboard.just_pressed(KeyCode::Space) && player.translation.y <= 0.21 {
-        player_state.velocity.y = 8.0;
-    }
+
     player_state.velocity.y -= 24.0 * dt;
     player.translation.y += player_state.velocity.y * dt;
+    if player.translation.y <= 0.25 {
+        player.translation.y = 0.25;
+        player_state.velocity.y = 0.0;
+        player_state.grounded = true;
+    }
 
-    let target = player.translation + Vec3::Y * 1.1;
-    let desired_camera = target + Vec3::new(0.0, 7.0, 12.0);
+    let target = player.translation + Vec3::Y * 1.45;
+    let cos_pitch = camera_state.pitch.cos();
+    let camera_offset = Vec3::new(
+        camera_state.yaw.sin() * cos_pitch,
+        camera_state.pitch.sin(),
+        camera_state.yaw.cos() * cos_pitch,
+    ) * camera_state.distance;
+    let desired_camera = target + camera_offset;
     for mut camera in &mut cameras {
-        camera.translation = camera.translation.lerp(desired_camera, (dt * 4.0).clamp(0.0, 1.0));
+        camera.translation = camera.translation.lerp(desired_camera, (dt * 8.0).clamp(0.0, 1.0));
         camera.look_at(target, Vec3::Y);
     }
 }
 
-fn egui_color(color: [f32; 4]) -> egui::Color32 {
+fn animate_player(
+    state: Res<RuntimePlayerState>,
+    mut limbs: Query<(&mut Transform, &RuntimeLimb)>,
+) {
+    let swing = state.walk_phase.sin() * 0.55;
+    for (mut transform, limb) in &mut limbs {
+        let angle = match limb.role {
+            2 => swing,
+            3 => -swing,
+            4 => -swing,
+            5 => swing,
+            _ => 0.0,
+        };
+        transform.rotation = limb.base_rotation * Quat::from_rotation_x(if state.moving { angle } else { 0.0 });
+    }
+}
+
+fn egui_color(color: [f32; 4], opacity: f32) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(
         (color[0].clamp(0.0, 1.0) * 255.0) as u8,
         (color[1].clamp(0.0, 1.0) * 255.0) as u8,
         (color[2].clamp(0.0, 1.0) * 255.0) as u8,
-        (color[3].clamp(0.0, 1.0) * 255.0) as u8,
+        (color[3].clamp(0.0, 1.0) * opacity.clamp(0.0, 1.0) * 255.0) as u8,
     )
+}
+
+fn gui_rect(element: &game_format::GameGuiElement, parent: egui::Rect) -> egui::Rect {
+    let parent_size = parent.size();
+    let width = (element.size[0] * parent_size.x + element.size[1]).max(0.0);
+    let height = (element.size[2] * parent_size.y + element.size[3]).max(0.0);
+    let x = parent.left() + element.position[0] * parent_size.x + element.position[1] - element.anchor_point[0] * width;
+    let y = parent.top() + element.position[2] * parent_size.y + element.position[3] - element.anchor_point[1] * height;
+    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, height))
+}
+
+fn text_alignment(x: i32, y: i32) -> (egui::Align2, egui::Pos2) {
+    let horizontal = match x {
+        1 => egui::Align::Center,
+        2 => egui::Align::Max,
+        _ => egui::Align::Min,
+    };
+    let vertical = match y {
+        0 => egui::Align::Min,
+        2 => egui::Align::Max,
+        _ => egui::Align::Center,
+    };
+    let anchor = egui::Align2([horizontal, vertical]);
+    let offset = egui::pos2(
+        match x { 1 => 0.0, 2 => -5.0, _ => 5.0 },
+        match y { 0 => 5.0, 2 => -5.0, _ => 0.0 },
+    );
+    (anchor, offset)
 }
 
 fn game_gui(
     mut contexts: EguiContexts,
     package: Res<GamePackage>,
+    textures: Res<RuntimeTextureHandles>,
     mut ui_state: ResMut<RuntimeUiState>,
+    mut camera_state: ResMut<RuntimeCameraState>,
+    mut script_log: ResMut<RuntimeScriptLog>,
+    keyboard: Res<ButtonInput<KeyCode>>,
 ) {
+    if keyboard.just_pressed(KeyCode::F1) {
+        ui_state.show_settings = !ui_state.show_settings;
+    }
+
+    let texture_ids: HashMap<String, egui::TextureId> = textures.0
+        .iter()
+        .map(|(asset_id, handle)| (asset_id.clone(), contexts.add_image(handle.clone())))
+        .collect();
+
+    let ctx = contexts.ctx_mut();
+    let screen = ctx.screen_rect();
+
+    if ui_state.show_settings {
+        egui::Window::new("Game settings")
+            .default_pos(egui::pos2(16.0, 48.0))
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label("Player nickname");
+                ui.text_edit_singleline(&mut ui_state.nickname);
+                ui.separator();
+                ui.label("Camera distance");
+                ui.add(egui::Slider::new(&mut camera_state.distance, 3.0..=75.0).suffix(" studs"));
+                ui.small("Mouse wheel also changes camera distance. Right mouse button rotates the camera.");
+                ui.separator();
+                ui.label("Luau output");
+                egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                    for line in &script_log.lines {
+                        ui.monospace(line);
+                    }
+                });
+                if !ui_state.last_action.is_empty() {
+                    ui.separator();
+                    ui.label(&ui_state.last_action);
+                }
+            });
+    }
+
+    egui::Area::new(egui::Id::new("runtime_hint"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(egui::pos2(screen.right() - 190.0, 12.0))
+        .show(ctx, |ui| {
+            egui::Frame::window(ui.style()).show(ui, |ui| {
+                ui.label(format!("Player: {}", if ui_state.nickname.trim().is_empty() { "Player" } else { ui_state.nickname.trim() }));
+                ui.small("F1 — Settings");
+            });
+        });
+
     if package.gui.is_empty() {
         return;
     }
-    let ctx = contexts.ctx_mut();
-    egui::Area::new(egui::Id::new("compiled_roblox_gui"))
-        .fixed_pos(egui::pos2(16.0, 16.0))
+
+    let mut rectangles = Vec::<egui::Rect>::with_capacity(package.gui.len());
+    let mut active = Vec::<bool>::with_capacity(package.gui.len());
+    for (index, element) in package.gui.iter().enumerate() {
+        if element.is_screen_gui {
+            rectangles.push(screen);
+            active.push(element.enabled);
+            continue;
+        }
+        let parent = element.parent_index
+            .and_then(|parent| rectangles.get(parent).copied())
+            .unwrap_or(screen);
+        let parent_active = element.parent_index.map(|parent| active.get(parent).copied().unwrap_or(true)).unwrap_or(true);
+        let visible = parent_active && element.visible && parent.is_positive();
+        rectangles.push(gui_rect(element, parent));
+        active.push(visible);
+    }
+
+    let mut draw_order: Vec<usize> = (0..package.gui.len()).collect();
+    draw_order.sort_by_key(|index| (package.gui[*index].display_order, package.gui[*index].z_index, *index));
+
+    egui::Area::new(egui::Id::new("roblox_screen_gui"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
         .show(ctx, |ui| {
-            egui::Frame::window(ui.style()).show(ui, |ui| {
-                ui.set_min_width(220.0);
-                ui.label(egui::RichText::new(&package.title).strong());
-                ui.separator();
-                for (index, element) in package.gui.iter().enumerate() {
-                    if !element.visible {
-                        continue;
+            ui.set_min_size(screen.size());
+            ui.set_max_size(screen.size());
+            ui.set_clip_rect(screen);
+
+            for index in draw_order {
+                let element = &package.gui[index];
+                if element.is_screen_gui || !active[index] {
+                    continue;
+                }
+                let rect = rectangles[index].intersect(screen);
+                if !rect.is_positive() {
+                    continue;
+                }
+
+                let is_button = matches!(element.class_name.as_str(), "TextButton" | "ImageButton");
+                let is_text_box = element.class_name == "TextBox";
+                let response = ui.interact(
+                    rect,
+                    egui::Id::new(("roblox_gui_element", index)),
+                    if is_button { egui::Sense::click() } else { egui::Sense::hover() },
+                );
+                let painter = ui.painter();
+
+                if element.background_transparency < 1.0 {
+                    let mut fill = egui_color(element.background_color, 1.0 - element.background_transparency);
+                    if is_button && response.hovered() {
+                        fill = egui_color(element.background_color, (1.0 - element.background_transparency) * 0.82);
                     }
-                    egui::Frame::group(ui.style())
-                        .fill(egui_color(element.background_color))
-                        .show(ui, |ui| {
-                            match element.class_name.as_str() {
-                                "TextButton" | "ImageButton" => {
-                                    let text = if element.text.is_empty() {
-                                        element.name.as_str()
-                                    } else {
-                                        element.text.as_str()
-                                    };
-                                    if ui.add(egui::Button::new(
-                                        egui::RichText::new(text).color(egui_color(element.text_color))
-                                    )).clicked() {
-                                        ui_state.last_action = format!("Button clicked: {}", element.name);
-                                    }
-                                }
-                                "TextBox" => {
-                                    let value = ui_state.text_inputs
-                                        .entry(index)
-                                        .or_insert_with(|| element.text.clone());
-                                    ui.text_edit_singleline(value);
-                                }
-                                "Frame" => {
-                                    if !element.name.is_empty() {
-                                        ui.label(egui::RichText::new(&element.name).strong());
-                                    }
-                                }
-                                "ImageLabel" => {
-                                    ui.label(format!("[Image] {}", element.name));
-                                }
-                                _ => {
-                                    ui.label(egui::RichText::new(&element.text).color(egui_color(element.text_color)));
-                                }
-                            }
-                        });
+                    painter.rect_filled(rect, 0.0, fill);
                 }
-                if !ui_state.last_action.is_empty() {
-                    ui.separator();
-                    ui.small(&ui_state.last_action);
+
+                if element.border_size > 0.0 {
+                    let border = egui_color(element.border_color, 0.85);
+                    let width = element.border_size.clamp(0.5, 6.0);
+                    painter.line_segment([rect.left_top(), rect.right_top()], egui::Stroke::new(width, border));
+                    painter.line_segment([rect.right_top(), rect.right_bottom()], egui::Stroke::new(width, border));
+                    painter.line_segment([rect.right_bottom(), rect.left_bottom()], egui::Stroke::new(width, border));
+                    painter.line_segment([rect.left_bottom(), rect.left_top()], egui::Stroke::new(width, border));
                 }
-            });
+
+                if let Some(asset_id) = element.image_asset_id.as_ref() {
+                    if let Some(texture) = texture_ids.get(asset_id) {
+                        painter.image(
+                            *texture,
+                            rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui_color([1.0, 1.0, 1.0, 1.0], 1.0 - element.image_transparency),
+                        );
+                    }
+                }
+
+                if is_text_box {
+                    let value = ui_state.text_inputs.entry(index).or_insert_with(|| element.text.clone());
+                    let edit_rect = rect.shrink(4.0);
+                    ui.put(edit_rect, egui::TextEdit::singleline(value).desired_width(edit_rect.width()));
+                } else if !element.text.is_empty() {
+                    let (alignment, offset) = text_alignment(element.text_x_alignment, element.text_y_alignment);
+                    let anchor = match (element.text_x_alignment, element.text_y_alignment) {
+                        (1, 0) => egui::Align2::CENTER_TOP,
+                        (1, 2) => egui::Align2::CENTER_BOTTOM,
+                        (2, 0) => egui::Align2::RIGHT_TOP,
+                        (2, 2) => egui::Align2::RIGHT_BOTTOM,
+                        (2, _) => egui::Align2::RIGHT_CENTER,
+                        (1, _) => egui::Align2::CENTER_CENTER,
+                        (_, 0) => egui::Align2::LEFT_TOP,
+                        (_, 2) => egui::Align2::LEFT_BOTTOM,
+                        _ => egui::Align2::LEFT_CENTER,
+                    };
+                    let pos = egui::pos2(
+                        match element.text_x_alignment { 1 => rect.center().x, 2 => rect.right() - 5.0, _ => rect.left() + 5.0 },
+                        match element.text_y_alignment { 0 => rect.top() + 5.0, 2 => rect.bottom() - 5.0, _ => rect.center().y },
+                    );
+                    let _ = alignment;
+                    let _ = offset;
+                    painter.text(
+                        pos,
+                        anchor,
+                        &element.text,
+                        egui::FontId::proportional(element.text_size),
+                        egui_color(element.text_color, 1.0 - element.text_transparency),
+                    );
+                }
+
+                if is_button && response.clicked() {
+                    ui_state.last_action = format!("Button pressed: {}", element.name);
+                }
+            }
         });
 }
 
@@ -351,10 +720,11 @@ fn main() {
 
     let title = package.title.clone();
     println!(
-        "Starting '{}': {} objects, {} GUI elements, {} embedded textures.",
+        "Starting '{}': {} objects, {} GUI elements, {} Luau scripts, {} embedded textures.",
         title,
         package.objects.len(),
         package.gui.len(),
+        package.scripts.len(),
         package.embedded_textures.len()
     );
 
@@ -366,7 +736,10 @@ fn main() {
         })
         .insert_resource(package)
         .init_resource::<RuntimePlayerState>()
+        .init_resource::<RuntimeCameraState>()
         .init_resource::<RuntimeUiState>()
+        .init_resource::<RuntimeTextureHandles>()
+        .init_resource::<RuntimeScriptLog>()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title,
@@ -377,7 +750,7 @@ fn main() {
             ..default()
         }))
         .add_plugins(EguiPlugin)
-        .add_systems(Startup, setup_game)
-        .add_systems(Update, (player_input, game_gui).chain())
+        .add_systems(Startup, (setup_game, execute_luau_scripts).chain())
+        .add_systems(Update, (player_input, animate_player, game_gui).chain())
         .run();
 }
