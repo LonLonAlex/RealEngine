@@ -1828,7 +1828,7 @@ fn editor_ui(
                 ui.separator();
                 ui.label(format!("Объектов: {}", rows.len()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label("RealEngine Studio 0.4.0");
+                    ui.label("RealEngine Studio 0.4.1");
                 });
             });
         });
