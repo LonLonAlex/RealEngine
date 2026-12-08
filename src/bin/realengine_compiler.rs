@@ -457,6 +457,14 @@ fn build_package(path: &Path, api_key: Option<&str>) -> Result<GamePackage, Stri
 
             let mut ids: Vec<_> = texture_ids.into_iter().collect();
             ids.sort();
+            if ids.len() > MAX_EMBEDDED_TEXTURES {
+                package.warnings.push(format!(
+                    "Found {} texture references; embedded at most {} in this build to keep the EXE size bounded.",
+                    ids.len(),
+                    MAX_EMBEDDED_TEXTURES
+                ));
+                ids.truncate(MAX_EMBEDDED_TEXTURES);
+            }
             for (index, id) in ids.iter().enumerate() {
                 println!("Texture {}/{}: {}", index + 1, ids.len(), id);
                 match download_texture(&client, id, &cache_dir, api_key) {
