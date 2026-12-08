@@ -1373,10 +1373,6 @@ fn apply_avatar_download(
             let Some(visual) = runtime.visual else {
                 return;
             };
-            for entity in &placeholders {
-                commands.entity(entity).despawn_recursive();
-            }
-
             match spawn_downloaded_avatar(
                 &mut commands,
                 visual,
@@ -1386,6 +1382,11 @@ fn apply_avatar_download(
                 &mut images,
             ) {
                 Ok(groups) => {
+                    // Only remove the fallback after the real avatar geometry
+                    // has been parsed and all of its mesh parts were queued.
+                    for entity in &placeholders {
+                        commands.entity(entity).despawn_recursive();
+                    }
                     runtime.avatar_username = avatar.username.clone();
                     state.status = format!(
                         "Загружен Roblox-аватар @{} (ID {}): {} частей OBJ и {} текстур. WASD — движение, Space — прыжок.",
@@ -1396,7 +1397,7 @@ fn apply_avatar_download(
                     );
                 }
                 Err(error) => {
-                    state.status = format!("Не удалось собрать 3D-аватар: {error}. Оставлен тестовый персонаж.");
+                    state.status = format!("Не удалось собрать 3D-аватар: {error}. Базовый персонаж оставлен.");
                 }
             }
         }
