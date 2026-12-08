@@ -1,0 +1,19 @@
+[package]
+name = "rbx2exe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "RBX2EXE"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+macroquad = { version = "0.4.16", default-features = false }
+rfd = "0.15.4"
+rbx_binary = "3.0.1"
+rbx_xml = "3.0.1"
+rbx_dom_weak = "4.2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
