@@ -437,6 +437,7 @@ fn setup_game(
 
     let mut mesh_cache = HashMap::<u8, Handle<Mesh>>::new();
     let mut material_cache = HashMap::<([u8; 4], Option<String>), Handle<StandardMaterial>>::new();
+    let mut decal_material_cache = HashMap::<String, Handle<StandardMaterial>>::new();
     let decal_mesh = meshes.add(Plane3d::default().mesh().size(2.0, 2.0));
 
     for object in &package.objects {
@@ -491,14 +492,20 @@ fn setup_game(
 
         for face_texture in &object.face_textures {
             if let Some(texture) = texture_handles.0.get(&face_texture.asset_id) {
-                let decal_material = materials.add(StandardMaterial {
-                    base_color: Color::WHITE,
-                    base_color_texture: Some(texture.clone()),
-                    alpha_mode: AlphaMode::Blend,
-                    unlit: true,
-                    cull_mode: None,
-                    ..default()
-                });
+                let decal_material = if let Some(existing) = decal_material_cache.get(&face_texture.asset_id) {
+                    existing.clone()
+                } else {
+                    let handle = materials.add(StandardMaterial {
+                        base_color: Color::WHITE,
+                        base_color_texture: Some(texture.clone()),
+                        alpha_mode: AlphaMode::Blend,
+                        unlit: true,
+                        cull_mode: None,
+                        ..default()
+                    });
+                    decal_material_cache.insert(face_texture.asset_id.clone(), handle.clone());
+                    handle
+                };
                 let decal = commands.spawn((
                     Mesh3d(decal_mesh.clone()),
                     MeshMaterial3d(decal_material),
