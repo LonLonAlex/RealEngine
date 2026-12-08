@@ -37,32 +37,34 @@ this exact redirect URL:
 
     http://localhost:47231/oauth/callback
 
-Enable the `openid` and `profile` scopes, then paste the app's Client ID into
-Settings → Roblox. Choose the PKCE/public-client flow; do not put a Client Secret
-inside the desktop app. Click **Login with Roblox** to sign in on Roblox's own
-website. RBX2EXE stores the linked profile locally; it does not ask for or store
-your Roblox password or browser cookies.
+Enable the `openid`, `profile`, and `legacy-asset:manage` scopes, then
+paste the app's Client ID into Settings → Roblox. Choose the PKCE/public-client
+flow; do not put a Client Secret inside the desktop app. Click **Login with
+Roblox** to sign in on Roblox's own website.
 
+The `legacy-asset:manage` permission lets RBX2EXE request supported cloud
+textures through Roblox Asset Delivery. Access tokens are refreshed when needed;
+the refresh session is encrypted with Windows DPAPI for the current Windows
+user. RBX2EXE does not ask for or store your Roblox password or browser cookies.
 Roblox currently requires an ID-verified account to register and publish OAuth
 applications. OAuth registration and scope availability are controlled by
-Roblox. Account sign-in identifies the Roblox user; it does not by itself
-replace the Open Cloud API key used by the current asset downloader.
+Roblox.
 
 ### Roblox cloud textures and images
 
 Roblox places usually store image and texture content as cloud asset IDs rather
-than embedding the image bytes in the place file. To download supported assets
-that your Roblox account or API key is allowed to access, create a Roblox Open
-Cloud API key with the **legacy-asset:manage** permission, then set the key as a
-Windows user environment variable before launching RBX2EXE:
+than embedding the image bytes in the place file. RBX2EXE tries the connected
+Roblox OAuth session first when importing a place. As an alternative, you can
+set an Open Cloud API key with **legacy-asset:manage** as a Windows user
+environment variable:
 
     [Environment]::SetEnvironmentVariable("RBX2EXE_ROBLOX_API_KEY", "YOUR_KEY", "User")
 
-Close and restart RBX2EXE after setting it. The converter reads the key from its
-environment and reports downloaded or unavailable assets in the Output panel.
-Never paste the API key into the repository or send it in chat. Assets that the
-key cannot access, and Roblox classes or mesh formats not yet implemented by
-the renderer, still require separate support.
+The API key is optional when Roblox OAuth is connected. The converter reports
+downloaded and unavailable assets in the Output panel. Never paste an API key
+into the repository or send it in chat. Assets that your account cannot access,
+and Roblox classes or mesh formats not yet implemented by the renderer, still
+require separate support.
 
 ## Important compatibility limits
 
@@ -97,7 +99,7 @@ The build produces:
 - build/bin/Release/RBX2RBXLX.exe — binary .rbxl converter.
 
 Keep the player and converter beside RBX2EXE.exe. The GitHub Actions artifact
-contains all three executables.
+contains all four executables.
 
 ## Tests
 
