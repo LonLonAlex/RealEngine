@@ -425,11 +425,18 @@ fn player_input(
     mut mouse_motion: EventReader<MouseMotion>,
     mut mouse_wheel: EventReader<MouseWheel>,
     mut contexts: EguiContexts,
+    ui_state: Res<RuntimeUiState>,
     mut player_state: ResMut<RuntimePlayerState>,
     mut camera_state: ResMut<RuntimeCameraState>,
     mut players: Query<&mut Transform, With<RuntimePlayer>>,
     mut cameras: Query<&mut Transform, (With<Camera3d>, Without<RuntimePlayer>)>,
 ) {
+    if !ui_state.started {
+        for _ in mouse_motion.read() {}
+        for _ in mouse_wheel.read() {}
+        return;
+    }
+
     let ctx = contexts.ctx_mut();
     let pointer_over_ui = ctx.is_pointer_over_area();
     let keyboard_over_ui = ctx.wants_keyboard_input();
@@ -601,7 +608,7 @@ fn game_gui(
     mut script_log: ResMut<RuntimeScriptLog>,
     keyboard: Res<ButtonInput<KeyCode>>,
 ) {
-    if keyboard.just_pressed(KeyCode::F1) {
+    if ui_state.started && keyboard.just_pressed(KeyCode::F1) {
         ui_state.show_settings = !ui_state.show_settings;
     }
 
@@ -612,6 +619,35 @@ fn game_gui(
 
     let ctx = contexts.ctx_mut();
     let screen = ctx.screen_rect();
+
+    if !ui_state.started {
+        egui::Area::new(egui::Id::new("runtime_start_screen"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::window(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(360.0);
+                    ui.heading(&package.title);
+                    ui.label("Введите имя игрока");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ui_state.nickname)
+                            .desired_width(330.0)
+                            .hint_text("Player"),
+                    );
+                    ui.add_space(8.0);
+                    if ui.button("▶ Играть").clicked() {
+                        if ui_state.nickname.trim().is_empty() {
+                            ui_state.nickname = "Player".to_string();
+                        }
+                        ui_state.started = true;
+                    }
+                    ui.small("F1 — настройки после запуска");
+                });
+            });
+        if !ui_state.started {
+            return;
+        }
+    }
 
     if ui_state.show_settings {
         egui::Window::new("Game settings")
@@ -745,8 +781,27 @@ fn game_gui(
         }
     }
 
+    let depths: Vec<usize> = package.gui.iter().map(|element| {
+        let mut depth = 0usize;
+        let mut parent = element.parent_index;
+        while let Some(parent_index) = parent {
+            depth += 1;
+            if depth > package.gui.len() {
+                break;
+            }
+            parent = package.gui.get(parent_index).and_then(|parent| parent.parent_index);
+        }
+        depth
+    }).collect();
+
     let mut draw_order: Vec<usize> = (0..package.gui.len()).collect();
-    draw_order.sort_by_key(|index| (package.gui[*index].display_order, package.gui[*index].z_index, *index));
+    // Render ancestors before descendants; within a hierarchy respect ZIndex.
+    draw_order.sort_by_key(|index| (
+        package.gui[*index].display_order,
+        depths[*index],
+        package.gui[*index].z_index,
+        *index
+    ));
 
     egui::Area::new(egui::Id::new("roblox_screen_gui"))
         .order(egui::Order::Foreground)
