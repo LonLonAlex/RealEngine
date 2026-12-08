@@ -31,24 +31,28 @@ It does not execute Roblox code during conversion.
 
 ### Roblox account sign-in
 
-RBX2EXE supports official Roblox OAuth sign-in from **Settings → Roblox**.
-Register a **public OAuth application** in the Roblox Creator Dashboard and add
-this exact redirect URL:
+RBX2EXE has an account window that opens on first launch, plus **File → Roblox
+Account**. It uses official Roblox OAuth and the browser-based authorization
+code flow with PKCE.
 
-    http://localhost:47231/oauth/callback
+Create an OAuth app in the Roblox Creator Dashboard. For the app configuration:
+- Select the **Creation & Productivity Tools** category.
+- Add the scopes `openid`, `profile`, and `legacy-asset:manage`.
+- Add this exact redirect URL:
 
-Enable the `openid`, `profile`, and `legacy-asset:manage` scopes, then
-paste the app's Client ID into Settings → Roblox. Choose the PKCE/public-client
-flow; do not put a Client Secret inside the desktop app. Click **Login with
-Roblox** to sign in on Roblox's own website.
+      http://localhost:47231/oauth/callback
 
-The `legacy-asset:manage` permission lets RBX2EXE request supported cloud
-textures through Roblox Asset Delivery. Access tokens are refreshed when needed;
-the refresh session is encrypted with Windows DPAPI for the current Windows
-user. RBX2EXE does not ask for or store your Roblox password or browser cookies.
-Roblox currently requires an ID-verified account to register and publish OAuth
-applications. OAuth registration and scope availability are controlled by
-Roblox.
+Paste both the app's **Client ID** and **Client Secret** into the RBX2EXE Roblox
+Account window, then click **Continue with Roblox**. The app secret is passed
+to the local helper over a private pipe; the helper stores the OAuth session
+(including the secret and refresh token) encrypted with Windows DPAPI. The
+secret is not written to `settings.json` or exposed in the helper command line.
+RBX2EXE never asks for or stores your Roblox password or browser cookies.
+
+Roblox keeps new OAuth apps in private mode for testing, with a limit of 10
+unique users; public distribution requires Roblox review. See the [Roblox OAuth
+registration guide](https://create.roblox.com/docs/cloud/auth/oauth2-registration)
+for registration requirements.
 
 ### Roblox cloud textures and images
 
@@ -60,7 +64,8 @@ environment variable:
 
     [Environment]::SetEnvironmentVariable("RBX2EXE_ROBLOX_API_KEY", "YOUR_KEY", "User")
 
-The API key is optional when Roblox OAuth is connected. The converter reports
+The API key is optional when Roblox OAuth is connected. The converter uses the
+connected OAuth session first when no API key is set, and reports
 downloaded and unavailable assets in the Output panel. Never paste an API key
 into the repository or send it in chat. Assets that your account cannot access,
 and Roblox classes or mesh formats not yet implemented by the renderer, still
