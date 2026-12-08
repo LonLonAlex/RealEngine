@@ -32,6 +32,10 @@ jobs:
         working-directory: tools/rbxl-converter
         run: go mod tidy
 
+      - name: Test Roblox binary converter
+        working-directory: tools/rbxl-converter
+        run: go test ./...
+
       - name: Build binary RBXL converter
         shell: pwsh
         working-directory: tools/rbxl-converter
