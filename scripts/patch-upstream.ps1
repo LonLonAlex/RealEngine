@@ -90,6 +90,27 @@ static bool ConvertRobloxPlace(const std::string& sourcePath,
     std::string importRoot(tempName);
     convertedPath = importRoot + "\\place.rbxlx";
     std::string assetsDir = importRoot + "\\Assets";
+    std::string logPath = importRoot + "\\converter.log";
+
+    SECURITY_ATTRIBUTES security = {};
+    security.nLength = sizeof(security);
+    security.bInheritHandle = TRUE;
+    HANDLE logFile = CreateFileA(
+        logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &security, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (logFile == INVALID_HANDLE_VALUE) {
+        if (err) *err = "cannot create converter log (Windows error " +
+                        std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    HANDLE nullInput = CreateFileA(
+        "NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (nullInput == INVALID_HANDLE_VALUE) {
+        CloseHandle(logFile);
+        if (err) *err = "cannot open NUL input for converter";
+        return false;
+    }
 
     std::string command = "\"" + converterPath + "\" \"" + sourcePath +
                           "\" \"" + convertedPath + "\" \"" + assetsDir + "\"";
@@ -98,10 +119,16 @@ static bool ConvertRobloxPlace(const std::string& sourcePath,
 
     STARTUPINFOA startup = {};
     startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = nullInput;
+    startup.hStdOutput = logFile;
+    startup.hStdError = logFile;
     PROCESS_INFORMATION process = {};
     BOOL started = CreateProcessA(
-        converterPath.c_str(), commandLine.data(), nullptr, nullptr, FALSE,
+        converterPath.c_str(), commandLine.data(), nullptr, nullptr, TRUE,
         CREATE_NO_WINDOW, nullptr, exeDir.c_str(), &startup, &process);
+    CloseHandle(nullInput);
+    CloseHandle(logFile);
     if (!started) {
         if (err) *err = "cannot start RBX2RBXLX.exe (Windows error " +
                         std::to_string(GetLastError()) + ")";
@@ -116,14 +143,29 @@ static bool ConvertRobloxPlace(const std::string& sourcePath,
 
     if (exitCode != 0 ||
         !std::ifstream(convertedPath, std::ios::binary).good()) {
-        if (err) *err = "Roblox place conversion failed; see converter output";
+        std::ifstream logFileIn(logPath, std::ios::binary);
+        std::string converterOutput(
+            (std::istreambuf_iterator<char>(logFileIn)),
+            std::istreambuf_iterator<char>());
+        if (converterOutput.size() > 16000) {
+            converterOutput = converterOutput.substr(0, 16000) +
+                              "\n...[log truncated; see " + logPath + "]";
+        }
+        if (converterOutput.empty())
+            converterOutput = "(converter produced no diagnostic output)";
+        if (err) {
+            *err = "Roblox place conversion failed (exit code " +
+                   std::to_string(exitCode) + "). Converter output:\n" +
+                   converterOutput + "\nFull log: " + logPath;
+        }
         return false;
     }
+
+    DeleteFileA(logPath.c_str());
     return true;
 }
 
-'@
-$doOpenMarker = "void EditorApp::DoOpenPath(const std::string& path) {"
+void EditorApp::DoOpenPath(const std::string& path) {"
 Replace-Once $editorPath $doOpenMarker ($helper + $doOpenMarker) "binary RBXL converter bridge"
 
 $oldImportBlock = @'
