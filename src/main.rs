@@ -1020,7 +1020,7 @@ fn editor_ui(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Скрыть").clicked() { state.script_panel_open = false; }
                     });
-                    ui.label(egui::RichText::new("Rhai • встроенный язык скриптов RealEngine").small().color(egui::Color32::GRAY));
+                    ui.label(egui::RichText::new("Luau • встроенный язык скриптов RealEngine").small().color(egui::Color32::GRAY));
                 });
                 ui.separator();
 
