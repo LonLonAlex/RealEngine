@@ -44,6 +44,13 @@ pub struct GameGuiElement {
     pub position: [f32; 4], // X scale, X offset, Y scale, Y offset
     pub size: [f32; 4],     // X scale, X offset, Y scale, Y offset
     pub anchor_point: [f32; 2],
+    pub padding: [f32; 8], // Left, top, right, bottom as scale/offset pairs
+    pub layout_mode: i32,  // 0 none, 1 vertical list, 2 horizontal list
+    pub layout_padding: [f32; 2],
+    pub layout_horizontal_alignment: i32,
+    pub layout_vertical_alignment: i32,
+    pub layout_order: i32,
+    pub corner_radius: [f32; 2],
     pub rotation: f32,
     pub z_index: i32,
     pub display_order: i32,
