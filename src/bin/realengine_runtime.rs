@@ -132,6 +132,247 @@ fn mesh_for_kind(kind: GeometryKind, meshes: &mut Assets<Mesh>) -> Handle<Mesh> 
     }
 }
 
+#[derive(Default)]
+struct ObjMeshGroup {
+    material_name: String,
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+}
+
+#[derive(Default, Clone)]
+struct ObjMaterialInfo {
+    diffuse: [f32; 3],
+    texture_hash: Option<String>,
+}
+
+fn avatar_obj_index(raw: &str, count: usize) -> Option<usize> {
+    let value = raw.parse::<i64>().ok()?;
+    if value > 0 {
+        usize::try_from(value - 1).ok().filter(|index| *index < count)
+    } else if value < 0 {
+        let index = count as i64 + value;
+        usize::try_from(index).ok().filter(|index| *index < count)
+    } else {
+        None
+    }
+}
+
+fn parse_avatar_obj(text: &str, bounds_min: Vec3, bounds_max: Vec3) -> Vec<ObjMeshGroup> {
+    let mut source_positions = Vec::<Vec3>::new();
+    let mut source_normals = Vec::<Vec3>::new();
+    let mut source_uvs = Vec::<Vec2>::new();
+    let mut groups = Vec::<ObjMeshGroup>::new();
+    let mut group_indices = HashMap::<String, usize>::new();
+    let mut current_material = String::from("default");
+
+    let bounds_height = (bounds_max.y - bounds_min.y).abs().max(0.01);
+    let scale = 5.4 / bounds_height;
+    let center_x = (bounds_min.x + bounds_max.x) * 0.5;
+    let center_z = (bounds_min.z + bounds_max.z) * 0.5;
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        match fields.next().unwrap_or("") {
+            "v" => {
+                let values: Vec<f32> = fields.filter_map(|value| value.parse().ok()).collect();
+                if values.len() >= 3 {
+                    source_positions.push(Vec3::new(values[0], values[1], values[2]));
+                }
+            }
+            "vn" => {
+                let values: Vec<f32> = fields.filter_map(|value| value.parse().ok()).collect();
+                if values.len() >= 3 {
+                    source_normals.push(Vec3::new(values[0], values[1], values[2]));
+                }
+            }
+            "vt" => {
+                let values: Vec<f32> = fields.filter_map(|value| value.parse().ok()).collect();
+                if values.len() >= 2 {
+                    source_uvs.push(Vec2::new(values[0], 1.0 - values[1]));
+                }
+            }
+            "usemtl" => {
+                current_material = fields.next().unwrap_or("default").to_string();
+            }
+            "f" => {
+                let face: Vec<(usize, Option<usize>, Option<usize>)> = fields
+                    .filter_map(|vertex| {
+                        let mut parts = vertex.split('/');
+                        let position = avatar_obj_index(parts.next().unwrap_or(""), source_positions.len())?;
+                        let uv = parts.next().and_then(|value| {
+                            if value.is_empty() { None } else { avatar_obj_index(value, source_uvs.len()) }
+                        });
+                        let normal = parts.next().and_then(|value| {
+                            if value.is_empty() { None } else { avatar_obj_index(value, source_normals.len()) }
+                        });
+                        Some((position, uv, normal))
+                    })
+                    .collect();
+
+                if face.len() < 3 {
+                    continue;
+                }
+
+                let group_index = *group_indices.entry(current_material.clone()).or_insert_with(|| {
+                    groups.push(ObjMeshGroup {
+                        material_name: current_material.clone(),
+                        ..default()
+                    });
+                    groups.len() - 1
+                });
+
+                for triangle_index in 1..face.len() - 1 {
+                    let triangle = [face[0], face[triangle_index], face[triangle_index + 1]];
+                    let p0 = source_positions[triangle[0].0];
+                    let p1 = source_positions[triangle[1].0];
+                    let p2 = source_positions[triangle[2].0];
+                    let face_normal = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+
+                    let group = &mut groups[group_index];
+                    for (position_index, uv_index, normal_index) in triangle {
+                        let position = source_positions[position_index];
+                        let local = Vec3::new(
+                            (position.x - center_x) * scale,
+                            (position.y - bounds_min.y) * scale,
+                            (position.z - center_z) * scale,
+                        );
+                        group.positions.push(local.to_array());
+                        let normal = normal_index
+                            .and_then(|index| source_normals.get(index).copied())
+                            .unwrap_or(face_normal)
+                            .normalize_or_zero();
+                        group.normals.push(normal.to_array());
+                        group.uvs.push(
+                            uv_index.and_then(|index| source_uvs.get(index).copied())
+                                .unwrap_or(Vec2::ZERO)
+                                .to_array(),
+                        );
+                        group.indices.push(group.indices.len() as u32);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    groups.retain(|group| !group.positions.is_empty());
+    groups
+}
+
+fn parse_avatar_mtl(mtl: &str) -> HashMap<String, ObjMaterialInfo> {
+    let mut materials = HashMap::new();
+    let mut current = String::new();
+
+    for line in mtl.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        match fields.next().unwrap_or("") {
+            "newmtl" => {
+                current = fields.next().unwrap_or("default").to_string();
+                materials.entry(current.clone()).or_insert(ObjMaterialInfo {
+                    diffuse: [1.0, 1.0, 1.0],
+                    texture_hash: None,
+                });
+            }
+            "Kd" => {
+                if let Some(material) = materials.get_mut(&current) {
+                    let values: Vec<f32> = fields.filter_map(|value| value.parse().ok()).collect();
+                    if values.len() >= 3 {
+                        material.diffuse = [values[0], values[1], values[2]];
+                    }
+                }
+            }
+            "map_Kd" => {
+                if let Some(material) = materials.get_mut(&current) {
+                    let file = fields.last().unwrap_or("");
+                    material.texture_hash = Some(
+                        file.rsplit('/').next().unwrap_or(file).trim_matches('"').to_string()
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    materials
+}
+
+fn avatar_material_texture(
+    material: &ObjMaterialInfo,
+    textures: &HashMap<String, Handle<Image>>,
+) -> Option<Handle<Image>> {
+    let reference = material.texture_hash.as_deref()?;
+    let reference = reference.trim_end_matches(".png")
+        .trim_end_matches(".jpg")
+        .trim_end_matches(".jpeg")
+        .trim_end_matches(".webp");
+    textures.iter().find(|(hash, _)| {
+        hash.as_str() == reference
+            || hash.ends_with(reference)
+            || reference.ends_with(hash.as_str())
+    }).map(|(_, handle)| handle.clone())
+}
+
+fn spawn_runtime_avatar(
+    commands: &mut Commands,
+    visual: Entity,
+    avatar: &GameAvatar,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    textures: &HashMap<String, Handle<Image>>,
+) -> Result<usize, String> {
+    let groups = parse_avatar_obj(
+        &avatar.obj,
+        Vec3::from_array(avatar.bounds_min),
+        Vec3::from_array(avatar.bounds_max),
+    );
+    if groups.is_empty() {
+        return Err("Avatar OBJ contains no valid triangle groups".to_string());
+    }
+    let mtl = parse_avatar_mtl(&avatar.mtl);
+
+    for group in &groups {
+        let info = mtl.get(&group.material_name).cloned().unwrap_or_default();
+        let texture = avatar_material_texture(&info, textures);
+        let material = materials.add(StandardMaterial {
+            base_color: Color::srgb(
+                info.diffuse[0].clamp(0.0, 1.0),
+                info.diffuse[1].clamp(0.0, 1.0),
+                info.diffuse[2].clamp(0.0, 1.0),
+            ),
+            base_color_texture: texture,
+            perceptual_roughness: 0.82,
+            metallic: 0.0,
+            alpha_mode: AlphaMode::Blend,
+            cull_mode: None,
+            ..default()
+        });
+
+        let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_indices(Indices::U32(group.indices.clone()))
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, group.positions.clone())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, group.normals.clone())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, group.uvs.clone());
+        let child = commands.spawn((
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(material),
+            Transform::IDENTITY,
+            Name::new(format!("Roblox Avatar / {}", group.material_name)),
+        )).id();
+        commands.entity(child).set_parent(visual);
+    }
+
+    Ok(groups.len())
+}
+
 fn face_transform(face: i32) -> Transform {
     let (translation, rotation) = match face {
         0 => (Vec3::new(1.006, 0.0, 0.0), Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2)), // Right
