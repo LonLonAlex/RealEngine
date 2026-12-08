@@ -2,7 +2,7 @@
 
 **RealEngine** — самостоятельный 3D-редактор и игровой движок на Rust с интерфейсом, вдохновлённым Roblox Studio.
 
-## RealEngine Studio 0.4.1
+## RealEngine Studio 0.5.0
 
 - 3D-сцена с сеткой, освещением и выделением объектов.
 - Выбор деталей непосредственно щелчком в окне сцены или через Explorer.
@@ -10,10 +10,20 @@
 - Камера: ПКМ + мышь — orbit, средняя кнопка — панорама, колесо — плавный zoom, WASD/QE — полёт, Shift — ускорение, F — фокус на выбранном объекте.
 - Inspector: имя, Position, Orientation, Size, цвет и Anchored.
 - Создание блоков, сфер, цилиндров и простого составного Player-рига.
-- Режим Play с базовой гравитацией и процедурной анимацией конечностей персонажа.
+- Режим Play с отдельным игровым персонажем, камерой от третьего лица, WASD, бегом на Shift, прыжком на Space и процедурным движением.
+- В окне запуска можно указать Roblox username и Open Cloud API key: RealEngine загружает 3D-модель аватара с геометрией, аксессуарами и доступными текстурами.
 - Script Editor со встроенным Luau-рантаймом и небольшим API объектов.
 - Сохранение и открытие `.realproj`, включая геометрию и исходники скриптов.
 
+## Игровой режим и Roblox-аватар
+
+Нажми **Играть**, введи точный Roblox username и Open Cloud API key, затем нажми **Запустить**. Пока аватар загружается, появляется базовый R6-персонаж. После успешной загрузки он заменяется 3D-моделью Roblox с геометрией, надетыми аксессуарами и доступными текстурами.
+
+Для 3D-аватара создай API key в [Roblox Creator Hub](https://create.roblox.com/dashboard/credentials) и включи разрешение **Thumbnails → Read**. Roblox ограничил неавторизованный доступ к Avatar 3D API с 23 марта 2026 года, поэтому одного username недостаточно. API key вводится в скрытое поле и используется только в памяти запущенного приложения: он не сохраняется в `.realproj` и не записывается в GitHub.
+
+**Управление:** WASD — ходьба, Shift — бег, Space — прыжок, ПКМ + мышь — вращение камеры, колесо — изменение расстояния, **Стоп** — возврат в редактор.
+
+Важно: Roblox Avatar 3D API отдаёт статическую OBJ-модель, а не скелет с AnimationController. Поэтому загружается внешний вид и аксессуары, но оригинальные Roblox-анимации пока не переносятся; на загруженной модели работает процедурное движение всего персонажа. У базового R6-манекена конечности двигаются отдельно. Физика игрока пока ограничена полом сцены — столкновения со всеми импортированными деталями ещё не реализованы.
 ## Импорт из Roblox Studio
 
 В Roblox Studio выбери **File → Save to File** (или **Download a Copy**) и сохрани place как `.rbxlx` или `.rbxl`. В RealEngine нажми **Импорт Roblox Place (.rbxl/.rbxlx)** и выбери этот файл.
@@ -58,7 +68,8 @@ Windows executable: `target/release/RealEngine.exe`.
 - bevy_egui
 - Luau via mlua
 - rbx-dom (`rbx_binary`, `rbx_xml`) for Roblox place parsing
-- reqwest + image for asynchronous Roblox texture downloads
+- reqwest + image for Roblox texture and avatar downloads
+- OBJ parsing for Roblox avatar geometry
 - Serde / JSON
 
 RealEngine — самостоятельный движок, а не форк Roblox Studio.
