@@ -18,7 +18,7 @@ fn main() {
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "RealEngine".to_string(),
-                resolution: (1440.0, 900.0).into(),
+                resolution: (1440.0_f32, 900.0_f32).into(),
                 resizable: true,
                 ..default()
             }),
@@ -173,7 +173,7 @@ fn setup_scene(
 
     for n in -40..=40 {
         let n = n as f32;
-        let material = if n == 0 {
+        let material = if n == 0.0 {
             axis_material.clone()
         } else {
             grid_material.clone()
@@ -257,7 +257,7 @@ fn camera_controls(
     mut orbit: ResMut<OrbitCamera>,
     mut cameras: Query<&mut Transform, With<EditorCamera>>,
 ) {
-    let dt = time.delta_seconds();
+    let dt = time.delta_secs();
 
     if mouse_buttons.pressed(MouseButton::Right) {
         for event in mouse_motion.read() {
@@ -503,7 +503,7 @@ fn editor_ui(
                         ui.collapsing("Размер", |ui| {
                             ui.horizontal(|ui| {
                                 ui.label("X");
-                                ui.add(egui::DragValue::new(&mut transform.scale.x).speed(0.05).clamp_range(0.05..=100.0));
+                                ui.add(egui::DragValue::new(&mut transform.scale.x).speed(0.05).range(0.05..=100.0));
                             });
                             ui.horizontal(|ui| {
                                 ui.label("Y");
@@ -710,7 +710,7 @@ fn simulate_scene(
         return;
     }
 
-    let dt = time.delta_seconds().min(0.05);
+    let dt = time.delta_secs().min(0.05);
     for (mut transform, mut object) in &mut objects {
         if object.anchored {
             continue;
