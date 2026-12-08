@@ -865,12 +865,16 @@ fn editor_ui(
                     state.script_panel_open = true;
                 }
             });
+            let mut select_script_from_explorer = None;
             for (index, script) in scripts.documents.iter().enumerate() {
                 let selected = scripts.selected == Some(index);
                 if ui.selectable_label(selected, format!("▤  {}", script.name)).clicked() {
-                    scripts.selected = Some(index);
-                    state.script_panel_open = true;
+                    select_script_from_explorer = Some(index);
                 }
+            }
+            if let Some(index) = select_script_from_explorer {
+                scripts.selected = Some(index);
+                state.script_panel_open = true;
             }
 
             ui.add_space(10.0);
