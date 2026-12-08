@@ -120,7 +120,7 @@ fn read_embedded_package() -> Result<GamePackage, String> {
 
     let package: GamePackage = serde_json::from_slice(&payload)
         .map_err(|e| format!("Game package is corrupted or unsupported: {e}"))?;
-    if package.format_version != 2 {
+    if package.format_version != 3 {
         return Err(format!("Unsupported game package version: {}. Rebuild this game with the latest compiler.", package.format_version));
     }
     Ok(package)
