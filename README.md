@@ -42,11 +42,13 @@ Roblox ограничил неавторизованное скачивание 
 - Читает `.rbxl`, `.rbxlx`, `.rbxm`, `.rbxmx`.
 - Конвертирует обычные `Part` в блоки, сферы и цилиндры; переносит Position/CFrame, Size, Color, Transparency и Anchored.
 - Читает `SpawnLocation` и использует её как точку появления.
-- Переносит базовые `TextureID` / `SurfaceAppearance.ColorMap` и дочерние `Decal` / `Texture` с указанием стороны детали.
-- Загружает изображения с API key, кэширует их и встраивает в конечную игру.
+- Переносит `TextureID` и `SurfaceAppearance.ColorMap`; также читает `RoughnessMap`, `MetalnessMap` и `NormalMap`.
+- Для обычных `Part` применяет ColorMap и объединяет RoughnessMap/MetalnessMap в PBR-карту Bevy.
+- Дочерние `Decal` и `Texture` размещаются на нужной грани, с масштабом по фактическому размеру детали; для `Texture` используются `StudsPerTileU/V`, tint и Transparency.
+- Загружает публичные/доступные изображения с API key, кэширует их и встраивает в конечную игру.
 - Изображения GUI (`ImageLabel`, `ImageButton`) также входят в список ресурсов.
 
-**Ограничение геометрии:** `MeshPart`, `UnionOperation`, `WedgePart`, `CornerWedgePart`, `TrussPart`, `Seat` пока заменяются блоками-прокси. Поэтому их исходная форма и UV-развёртка не совпадут с Roblox, даже если исходная текстура успешно скачана. Точный перенос mesh-геометрии — отдельная задача.
+**Ограничение геометрии:** `MeshPart`, `UnionOperation`, `WedgePart`, `CornerWedgePart`, `TrussPart`, `Seat` пока заменяются блоками-прокси. Поэтому их исходная форма и UV-развёртка не совпадут с Roblox, даже если исходная текстура успешно скачана. NormalMap считывается и встраивается, но пока не применяется: runtime ещё не генерирует tangent-векторы для мешей. Точный перенос mesh-геометрии/UV, NormalMap и части визуальных свойств остаётся отдельной задачей.
 
 ### GUI
 
