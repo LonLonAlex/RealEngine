@@ -645,4 +645,6 @@ Replace-Once $editorPath '        looseDir = p.parent_path().string();' '       
 Replace-Once $editorPath '        std::string fname = p.filename().string();' '        std::string fname = p.filename().u8string();' "project Unicode file name"
 
 
+& (Join-Path $PSScriptRoot "patch-quality.ps1")
+
 Write-Host "RBX2EXE integration patches applied."
