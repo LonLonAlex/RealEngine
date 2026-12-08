@@ -3,7 +3,7 @@ mod game_format;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use bevy::prelude::{EulerRot, Mat3, Quat, Vec3};
-use game_format::{GameGuiElement, GameObject, GamePackage, GeometryKind};
+use game_format::{GameGuiElement, GameObject, GamePackage, GameScript, GameTexture, GeometryKind};
 use rbx_dom_weak::{types::{Ref, Variant}, ustr, WeakDom};
 use std::{
     collections::{HashMap, HashSet},
