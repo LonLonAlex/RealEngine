@@ -32,5 +32,6 @@ jobs:
             target/release/realengine-compiler.exe
             target/release/realengine-runtime.exe
             BuildGame.bat
+            BuildGame.ps1
           if-no-files-found: error
           retention-days: 30
