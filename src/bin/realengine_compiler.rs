@@ -25,7 +25,8 @@ fn usage() {
     println!("Usage:");
     println!("  RealEngineCompiler.exe build <place.rbxl|place.rbxlx|model.rbxm|model.rbxmx> --runtime <RealEngineRuntime.exe> --output <Game.exe>");
     println!();
-    println!("The compiler creates a standalone Windows executable by embedding the converted scene and downloaded public textures into the RealEngine runtime.");
+    println!("The compiler embeds supported scene data, GUI layout, Luau source and authenticated image assets into RealEngine Runtime.");
+    println!("For authenticated Roblox textures, set RE_ASSET_API_KEY to an Open Cloud key with legacy-asset:manage and asset access.");
 }
 
 fn read_vector3(instance: &rbx_dom_weak::Instance, property: &str) -> Option<Vec3> {
