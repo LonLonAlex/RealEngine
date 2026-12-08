@@ -20,7 +20,7 @@
 
 ```lua
 print("Hello from RealEngine!")
-local block = spawn_block(0, 3, 0)
+spawn_block(0, 3, 0)
 set_object_color(1, 0.2, 0.8, 1)
 ```
 
