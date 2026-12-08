@@ -7,7 +7,13 @@ use bevy::{
 use bevy_egui::{egui, EguiContexts, EguiPlugin};
 use mlua::{Lua, MultiValue, Value};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::{
+    fs::File,
+    io::BufReader,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use rbx_dom_weak::{types::Variant, ustr, WeakDom};
 
 fn main() {
     App::new()
@@ -222,6 +228,253 @@ struct SavedObject {
     anchored: bool,
     #[serde(default)]
     character_role: Option<LimbRole>,
+}
+
+
+#[derive(Default)]
+struct ImportedPlace {
+    parts: Vec<ImportedPart>,
+    scripts: Vec<ScriptDocument>,
+    mesh_proxies: usize,
+    ignored_instances: usize,
+}
+
+struct ImportedPart {
+    name: String,
+    kind: ObjectKind,
+    position: Vec3,
+    rotation: Quat,
+    scale: Vec3,
+    color: [f32; 4],
+    anchored: bool,
+}
+
+fn read_vector3(instance: &rbx_dom_weak::Instance, property: &str) -> Option<Vec3> {
+    match instance.properties.get(&ustr(property)) {
+        Some(Variant::Vector3(value)) => Some(Vec3::new(value.x, value.y, value.z)),
+        _ => None,
+    }
+}
+
+fn read_color(instance: &rbx_dom_weak::Instance) -> [f32; 4] {
+    match instance.properties.get(&ustr("Color")) {
+        Some(Variant::Color3(value)) => [value.r, value.g, value.b, 1.0],
+        Some(Variant::Color3uint8(value)) => [
+            value.r as f32 / 255.0,
+            value.g as f32 / 255.0,
+            value.b as f32 / 255.0,
+            1.0,
+        ],
+        _ => [0.64, 0.64, 0.68, 1.0],
+    }
+}
+
+fn read_part_transform(instance: &rbx_dom_weak::Instance) -> (Vec3, Quat) {
+    let cframe = match instance.properties.get(&ustr("CFrame")) {
+        Some(Variant::CFrame(value)) => Some(*value),
+        Some(Variant::OptionalCFrame(Some(value))) => Some(*value),
+        _ => None,
+    };
+
+    if let Some(cframe) = cframe {
+        let matrix = Mat3::from_cols(
+            Vec3::new(
+                cframe.orientation.x.x,
+                cframe.orientation.x.y,
+                cframe.orientation.x.z,
+            ),
+            Vec3::new(
+                cframe.orientation.y.x,
+                cframe.orientation.y.y,
+                cframe.orientation.y.z,
+            ),
+            Vec3::new(
+                cframe.orientation.z.x,
+                cframe.orientation.z.y,
+                cframe.orientation.z.z,
+            ),
+        );
+        return (
+            Vec3::new(cframe.position.x, cframe.position.y, cframe.position.z),
+            Quat::from_mat3(&matrix).normalize(),
+        );
+    }
+
+    let position = read_vector3(instance, "Position").unwrap_or(Vec3::ZERO);
+    let orientation = read_vector3(instance, "Orientation").unwrap_or(Vec3::ZERO);
+    let rotation = Quat::from_euler(
+        EulerRot::XYZ,
+        orientation.x.to_radians(),
+        orientation.y.to_radians(),
+        orientation.z.to_radians(),
+    );
+    (position, rotation)
+}
+
+fn read_part_kind(instance: &rbx_dom_weak::Instance) -> ObjectKind {
+    match instance.properties.get(&ustr("Shape")) {
+        Some(Variant::EnumItem(value)) if value.ty == "PartType" => match value.value {
+            0 => ObjectKind::Sphere,
+            2 => ObjectKind::Cylinder,
+            _ => ObjectKind::Block,
+        },
+        Some(Variant::Enum(value)) => match value.to_u32() {
+            0 => ObjectKind::Sphere,
+            2 => ObjectKind::Cylinder,
+            _ => ObjectKind::Block,
+        },
+        _ => ObjectKind::Block,
+    }
+}
+
+fn is_supported_part_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Part"
+            | "MeshPart"
+            | "UnionOperation"
+            | "WedgePart"
+            | "CornerWedgePart"
+            | "TrussPart"
+            | "SpawnLocation"
+            | "Seat"
+            | "VehicleSeat"
+    )
+}
+
+fn import_roblox_place(path: &Path) -> Result<ImportedPlace, String> {
+    let file = File::open(path)
+        .map_err(|error| format!("Не удалось открыть файл: {error}"))?;
+    let reader = BufReader::new(file);
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let dom: WeakDom = match extension.as_str() {
+        "rbxlx" | "rbxmx" => rbx_xml::from_reader_default(reader)
+            .map_err(|error| format!("Ошибка разбора Roblox XML: {error}"))?,
+        "rbxl" | "rbxm" => rbx_binary::from_reader(reader)
+            .map_err(|error| format!("Ошибка разбора Roblox binary: {error}"))?,
+        _ => return Err("Поддерживаются только файлы .rbxl и .rbxlx (также .rbxm/.rbxmx для моделей).".to_string()),
+    };
+
+    let mut imported = ImportedPlace::default();
+
+    for instance in dom.descendants() {
+        let class = instance.class.as_str();
+
+        if is_supported_part_class(class) {
+            let (position, rotation) = read_part_transform(instance);
+            let size = read_vector3(instance, "Size").unwrap_or(Vec3::splat(2.0));
+            let anchored = matches!(
+                instance.properties.get(&ustr("Anchored")),
+                Some(Variant::Bool(true))
+            );
+            let kind = if class == "Part" {
+                read_part_kind(instance)
+            } else {
+                ObjectKind::Block
+            };
+
+            if matches!(class, "MeshPart" | "UnionOperation") {
+                imported.mesh_proxies += 1;
+            }
+
+            imported.parts.push(ImportedPart {
+                name: if instance.name.is_empty() {
+                    class.to_string()
+                } else {
+                    instance.name.clone()
+                },
+                kind,
+                position,
+                rotation,
+                scale: (size * 0.5).max(Vec3::splat(0.025)),
+                color: read_color(instance),
+                anchored,
+            });
+            continue;
+        }
+
+        if matches!(class, "Script" | "LocalScript" | "ModuleScript") {
+            if let Some(Variant::String(source)) =
+                instance.properties.get(&ustr("Source"))
+            {
+                imported.scripts.push(ScriptDocument {
+                    name: format!("{} - {}", class, instance.name),
+                    source: source.clone(),
+                });
+            } else {
+                imported.ignored_instances += 1;
+            }
+            continue;
+        }
+
+        if !matches!(
+            class,
+            "DataModel"
+                | "Workspace"
+                | "Folder"
+                | "Model"
+                | "Lighting"
+                | "Players"
+                | "ReplicatedStorage"
+                | "ReplicatedFirst"
+                | "ServerStorage"
+                | "ServerScriptService"
+                | "StarterGui"
+                | "StarterPack"
+                | "StarterPlayer"
+                | "SoundService"
+                | "Teams"
+                | "Terrain"
+                | "Camera"
+                | "Animator"
+                | "Humanoid"
+                | "Attachment"
+                | "Motor6D"
+                | "Weld"
+                | "WeldConstraint"
+                | "SpecialMesh"
+                | "Decal"
+                | "Texture"
+                | "SurfaceAppearance"
+                | "PointLight"
+                | "SpotLight"
+                | "SurfaceLight"
+                | "ParticleEmitter"
+                | "Fire"
+                | "Smoke"
+                | "Sparkles"
+                | "Highlight"
+                | "BillboardGui"
+                | "SurfaceGui"
+                | "ScreenGui"
+                | "UICorner"
+                | "UIStroke"
+                | "UIGradient"
+                | "TextLabel"
+                | "TextButton"
+                | "TextBox"
+                | "ImageLabel"
+                | "ImageButton"
+                | "Sound"
+                | "Animation"
+        ) {
+            imported.ignored_instances += 1;
+        }
+    }
+
+    if imported.parts.is_empty() && imported.scripts.is_empty() {
+        return Err(
+            "Файл прочитан, но в нём не найдено поддерживаемых BasePart или Script-объектов."
+                .to_string(),
+        );
+    }
+
+    Ok(imported)
 }
 
 fn setup_scene(
@@ -742,6 +995,7 @@ fn editor_ui(
     )>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut orbit: ResMut<OrbitCamera>,
 ) {
     let ctx = contexts.ctx_mut();
     let mut visuals = egui::Visuals::dark();
@@ -766,6 +1020,7 @@ fn editor_ui(
     let mut new_script = false;
     let mut delete_script = false;
     let mut run_script_source: Option<String> = None;
+    let mut import_roblox_path: Option<PathBuf> = None;
 
     egui::TopBottomPanel::top("realengine_toolbar")
         .exact_height(72.0)
@@ -830,6 +1085,11 @@ fn editor_ui(
                     state.script_panel_open = true;
                 }
                 ui.separator();
+                if ui.button("Импорт Roblox Place (.rbxl/.rbxlx)").clicked() {
+                    import_roblox_path = rfd::FileDialog::new()
+                        .add_filter("Roblox Place / Model", &["rbxl", "rbxlx", "rbxm", "rbxmx"])
+                        .pick_file();
+                }
                 ui.label(egui::RichText::new(format!("Инструмент: {}", state.tool.title())).small().color(egui::Color32::LIGHT_BLUE));
                 ui.label(egui::RichText::new("ПКМ — камера • F — фокус").small().color(egui::Color32::GRAY));
             });
@@ -1229,6 +1489,88 @@ fn editor_ui(
         if scripts.output.len() > 150 {
             let excess = scripts.output.len() - 150;
             scripts.output.drain(0..excess);
+        }
+    }
+
+    if let Some(path) = import_roblox_path {
+        match import_roblox_place(&path) {
+            Ok(imported) => {
+                let old_entities: Vec<Entity> =
+                    objects.iter_mut().map(|(entity, _, _, _, _, _, _)| entity).collect();
+                for entity in old_entities {
+                    commands.entity(entity).despawn();
+                }
+
+                state.selected = None;
+                state.next_id = 1;
+
+                let imported_count = imported.parts.len();
+                let mut focus_sum = Vec3::ZERO;
+                for part in imported.parts {
+                    focus_sum += part.position;
+                    let id = state.next_id;
+                    state.next_id += 1;
+                    let entity = commands
+                        .spawn((
+                            Mesh3d(mesh_for_kind(part.kind, &mut meshes)),
+                            MeshMaterial3d(materials.add(material_for_color(part.color))),
+                            Transform {
+                                translation: part.position,
+                                rotation: part.rotation,
+                                scale: part.scale,
+                            },
+                            Name::new(part.name),
+                            EditorObject {
+                                id,
+                                kind: part.kind,
+                                color: part.color,
+                                anchored: part.anchored,
+                                velocity: Vec3::ZERO,
+                            },
+                        ))
+                        .id();
+                    if state.selected.is_none() {
+                        state.selected = Some(entity);
+                    }
+                }
+
+                if imported_count > 0 {
+                    orbit.focus = focus_sum / imported_count as f32;
+                    orbit.distance = (imported_count as f32).sqrt().mul_add(1.7, 18.0).clamp(18.0, 100.0);
+                }
+
+                let script_count = imported.scripts.len();
+                scripts.documents = imported.scripts;
+                scripts.selected = if scripts.documents.is_empty() { None } else { Some(0) };
+                scripts.output.push(format!(
+                    "Импорт Roblox: {} деталей, {} скриптов, {} MeshPart/Union заменены блоками, {} прочих объектов пропущено.",
+                    imported_count,
+                    script_count,
+                    imported.mesh_proxies,
+                    imported.ignored_instances
+                ));
+                if scripts.output.len() > 150 {
+                    let excess = scripts.output.len() - 150;
+                    scripts.output.drain(0..excess);
+                }
+
+                let project_stem = path
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("ImportedRobloxPlace");
+                state.project_name = project_stem.to_string();
+                state.project_path = format!("{project_stem}.realproj");
+                state.script_panel_open = script_count > 0;
+                state.status = format!(
+                    "Импортировано: {imported_count} деталей и {script_count} скриптов. Сохрани как .realproj."
+                );
+                if imported.mesh_proxies > 0 || imported.ignored_instances > 0 {
+                    state.status.push_str(" Некоторые Roblox-типы пока требуют конвертации.");
+                }
+            }
+            Err(error) => {
+                state.status = format!("Ошибка импорта Roblox: {error}");
+            }
         }
     }
 
