@@ -251,7 +251,8 @@ func login(clientID, clientSecret, statusPath, accountPath string) error {
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
 	form.Set("client_id", clientID)
-	form.Set("client_secret", clientSecret)
+	// This is the PKCE public-client exchange: send the verifier below and
+	// deliberately omit client_secret from the authorization-code request.
 	form.Set("code", callback.code)
 	form.Set("redirect_uri", redirectURI)
 	form.Set("code_verifier", verifier)
