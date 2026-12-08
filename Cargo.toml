@@ -1,6 +1,6 @@
 [package]
 name = "realengine"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "RealEngine Studio - a Rust 3D editor and game engine"
 license = "MIT"
@@ -19,3 +19,5 @@ rfd = "0.15.4"
 rbx_dom_weak = "4.2.0"
 rbx_xml = "3.0.1"
 rbx_binary = "3.0.1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga", "webp"] }
