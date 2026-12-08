@@ -264,6 +264,9 @@ fn build_package(path: &Path, api_key: Option<&str>, avatar_username: Option<&st
                 transparency,
                 anchored: read_bool(instance, "Anchored", true),
                 texture_asset_id: texture,
+                normal_texture_id: None,
+                roughness_texture_id: None,
+                metalness_texture_id: None,
                 face_textures: Vec::new(),
                 spawn_location: class == "SpawnLocation",
             });
@@ -378,6 +381,27 @@ fn build_package(path: &Path, api_key: Option<&str>, avatar_username: Option<&st
                 if objects[index].texture_asset_id.is_none() {
                     objects[index].texture_asset_id = Some(id);
                 }
+            }
+            if let Some(id) = ["NormalMap", "NormalMapContent"]
+                .iter()
+                .find_map(|property| read_asset_id(instance, property))
+            {
+                texture_ids.insert(id.clone());
+                objects[index].normal_texture_id = Some(id);
+            }
+            if let Some(id) = ["RoughnessMap", "RoughnessMapContent"]
+                .iter()
+                .find_map(|property| read_asset_id(instance, property))
+            {
+                texture_ids.insert(id.clone());
+                objects[index].roughness_texture_id = Some(id);
+            }
+            if let Some(id) = ["MetalnessMap", "MetalnessMapContent"]
+                .iter()
+                .find_map(|property| read_asset_id(instance, property))
+            {
+                texture_ids.insert(id.clone());
+                objects[index].metalness_texture_id = Some(id);
             }
         } else if let Some(id) = ["Texture", "TextureContent"]
             .iter()
