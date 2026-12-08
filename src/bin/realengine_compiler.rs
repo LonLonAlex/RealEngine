@@ -418,11 +418,23 @@ fn build_package(path: &Path, api_key: Option<&str>) -> Result<GamePackage, Stri
                         package.embedded_textures.insert(id.clone(), BASE64.encode(bytes));
                     }
                     Err(error) => {
+                        let stop_batch = error.contains("HTTP 401")
+                            || error.contains("HTTP 403")
+                            || error.contains("HTTP 429");
                         package.warnings.push(format!("Texture {id} could not be embedded: {error}"));
+                        if stop_batch {
+                            let remaining = ids.len().saturating_sub(index + 1);
+                            if remaining > 0 {
+                                package.warnings.push(format!(
+                                    "Stopped the remaining {remaining} texture requests to avoid repeated authorization/rate-limit failures."
+                                ));
+                            }
+                            break;
+                        }
                     }
                 }
                 if index + 1 < ids.len() {
-                    thread::sleep(Duration::from_millis(650));
+                    thread::sleep(Duration::from_millis(1100));
                 }
             }
         } else {
