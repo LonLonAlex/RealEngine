@@ -28,6 +28,10 @@ jobs:
         shell: pwsh
         run: ./scripts/patch-upstream.ps1
 
+      - name: Prepare Go converter dependencies
+        working-directory: tools/rbxl-converter
+        run: go mod tidy
+
       - name: Build binary RBXL converter
         shell: pwsh
         working-directory: tools/rbxl-converter
