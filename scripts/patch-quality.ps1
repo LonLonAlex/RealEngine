@@ -772,3 +772,312 @@ Replace-Once $settingsCppPath @'
     j["robloxClientId"] = robloxClientId;
     std::ofstream f(path, std::ios::trunc);
 '@ "save Roblox OAuth client ID"
+
+
+
+# ---------------------------------------------------------------------------
+# OAuth correction: Roblox requires client_secret at token and refresh
+# exchange. Read the secret from a private stdin pipe; persist only DPAPI data.
+# Also make the account window visible without navigating through Settings.
+# ---------------------------------------------------------------------------
+
+Replace-Once $editorHeaderPath @'
+    void DrawSettings();
+    void StartRobloxLogin();
+    void RefreshRobloxAccount();
+    void ApplySettings(); // pushes settings_ into ImGui theme/scale/language
+    char robloxClientIdInput_[160] = {};
+    std::string robloxUsername_;
+'@ @'
+    void DrawSettings();
+    void DrawRobloxAuthDialog();
+    void StartRobloxLogin();
+    void RefreshRobloxAccount();
+    void ApplySettings(); // pushes settings_ into ImGui theme/scale/language
+    bool showRobloxAuthDialog_ = false;
+    char robloxClientIdInput_[160] = {};
+    char robloxClientSecretInput_[512] = {};
+    std::string robloxUsername_;
+'@ "visible Roblox login window state and secret input"
+
+Replace-Once $editorPath @'
+    RefreshRobloxAccount();
+    SetLanguage(settings_.language);
+'@ @'
+    RefreshRobloxAccount();
+    showRobloxAuthDialog_ = robloxAuthState_ != "connected";
+    SetLanguage(settings_.language);
+'@ "open Roblox login window until account is connected"
+
+# Replace the original helper launcher with a stdin pipe. This keeps the
+# Client Secret out of process command lines and settings.json.
+$editorSource = [System.IO.File]::ReadAllText($editorPath)
+if (-not $editorSource.Contains("Both Roblox OAuth Client ID and Client Secret are required.")) {
+    $loginStart = $editorSource.IndexOf("void EditorApp::StartRobloxLogin() {",
+        [System.StringComparison]::Ordinal)
+    $loginEnd = $editorSource.IndexOf("void EditorApp::DrawSettings() {",
+        $loginStart, [System.StringComparison]::Ordinal)
+    if ($loginStart -lt 0 -or $loginEnd -lt 0) {
+        throw "Cannot find Roblox sign-in function boundaries in $editorPath."
+    }
+    $newLogin = @'
+void EditorApp::StartRobloxLogin() {
+    settings_.robloxClientId = robloxClientIdInput_;
+    settings_.Save();
+    if (settings_.robloxClientId.empty() ||
+        robloxClientSecretInput_[0] == '\0') {
+        robloxAuthState_ = "error";
+        robloxAuthMessage_ =
+            "Both Roblox OAuth Client ID and Client Secret are required.";
+        return;
+    }
+
+    std::vector<wchar_t> modulePath(32768, L'\0');
+    DWORD length = GetModuleFileNameW(nullptr, modulePath.data(),
+                                      static_cast<DWORD>(modulePath.size()));
+    if (length == 0 || length >= modulePath.size()) {
+        robloxAuthState_ = "error";
+        robloxAuthMessage_ = "Cannot locate RBX2EXE.exe.";
+        return;
+    }
+    std::wstring exe(modulePath.data(), length);
+    size_t slash = exe.find_last_of(L"\\/");
+    std::wstring directory = slash == std::wstring::npos
+                                 ? L"."
+                                 : exe.substr(0, slash);
+    std::wstring helper = directory + L"\\RBX2EXEAuth.exe";
+    if (GetFileAttributesW(helper.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        robloxAuthState_ = "error";
+        robloxAuthMessage_ =
+            "RBX2EXEAuth.exe is missing. Download the latest complete build.";
+        return;
+    }
+
+    SECURITY_ATTRIBUTES security = {};
+    security.nLength = sizeof(security);
+    security.bInheritHandle = TRUE;
+    HANDLE childInput = nullptr, parentInput = nullptr;
+    if (!CreatePipe(&childInput, &parentInput, &security, 0) ||
+        !SetHandleInformation(parentInput, HANDLE_FLAG_INHERIT, 0)) {
+        DWORD code = GetLastError();
+        if (childInput) CloseHandle(childInput);
+        if (parentInput) CloseHandle(parentInput);
+        robloxAuthState_ = "error";
+        robloxAuthMessage_ = "Could not create secure sign-in input (Windows error " +
+                             std::to_string(code) + ").";
+        return;
+    }
+    HANDLE nullOutput = CreateFileW(
+        L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &security, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (nullOutput == INVALID_HANDLE_VALUE) {
+        DWORD code = GetLastError();
+        CloseHandle(childInput);
+        CloseHandle(parentInput);
+        robloxAuthState_ = "error";
+        robloxAuthMessage_ = "Could not prepare sign-in helper output (Windows error " +
+                             std::to_string(code) + ").";
+        return;
+    }
+
+    std::wstring command = QuoteWindowsArgument(helper) + L" --login";
+    std::vector<wchar_t> commandLine(command.begin(), command.end());
+    commandLine.push_back(L'\0');
+
+    STARTUPINFOW startup = {};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = childInput;
+    startup.hStdOutput = nullOutput;
+    startup.hStdError = nullOutput;
+    PROCESS_INFORMATION process = {};
+    BOOL started = CreateProcessW(
+        helper.c_str(), commandLine.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW, nullptr, directory.c_str(), &startup, &process);
+    DWORD createError = started ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(childInput);
+    CloseHandle(nullOutput);
+    if (!started) {
+        CloseHandle(parentInput);
+        robloxAuthState_ = "error";
+        robloxAuthMessage_ = "Could not start the Roblox sign-in helper (Windows error " +
+                             std::to_string(createError) + ").";
+        return;
+    }
+
+    nlohmann::json credentials;
+    credentials["clientId"] = settings_.robloxClientId;
+    credentials["clientSecret"] = robloxClientSecretInput_;
+    std::string payload = credentials.dump();
+    SecureZeroMemory(robloxClientSecretInput_, sizeof(robloxClientSecretInput_));
+    DWORD expected = static_cast<DWORD>(payload.size());
+    DWORD written = 0;
+    BOOL sent = WriteFile(parentInput, payload.data(), expected, &written, nullptr);
+    SecureZeroMemory(payload.data(), payload.size());
+    CloseHandle(parentInput);
+    if (!sent || written != expected) {
+        TerminateProcess(process.hProcess, 1);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        robloxAuthState_ = "error";
+        robloxAuthMessage_ =
+            "Could not pass OAuth credentials to the local sign-in helper.";
+        return;
+    }
+
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    robloxAuthState_ = "pending";
+    robloxAuthMessage_ =
+        "Roblox sign-in opened in your browser. Approve access there.";
+    robloxAuthPollAt_ = 0.0;
+}
+
+'@
+    $editorSource = $editorSource.Substring(0, $loginStart) +
+                    $newLogin + $editorSource.Substring($loginEnd)
+    [System.IO.File]::WriteAllText($editorPath, $editorSource, $utf8NoBom)
+}
+
+Replace-Once $editorPath @'
+            ImGui::InputText("##robloxClientId", robloxClientIdInput_,
+                             sizeof(robloxClientIdInput_));
+            if (ImGui::Button("Save Client ID")) {
+'@ @'
+            ImGui::InputText("##robloxClientId", robloxClientIdInput_,
+                             sizeof(robloxClientIdInput_));
+            ImGui::TextUnformatted("Roblox OAuth Client Secret");
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputText("##robloxClientSecret", robloxClientSecretInput_,
+                             sizeof(robloxClientSecretInput_),
+                             ImGuiInputTextFlags_Password);
+            if (ImGui::Button("Save Client ID")) {
+'@ "add Client Secret field to Settings"
+
+Replace-Once $editorPath @'
+        if (ImGui::MenuItem(T("Settings..."), nullptr, false))
+            showSettings_ = true;
+        ImGui::Separator();
+'@ @'
+        if (ImGui::MenuItem(T("Settings..."), nullptr, false))
+            showSettings_ = true;
+        if (ImGui::MenuItem("Roblox Account..."))
+            showRobloxAuthDialog_ = true;
+        ImGui::Separator();
+'@ "add Roblox Account menu item"
+
+Replace-Once $editorPath @'
+    DrawSettings();
+    DrawWelcome();
+    DrawToasts();
+'@ @'
+    DrawSettings();
+    DrawWelcome();
+    DrawRobloxAuthDialog();
+    DrawToasts();
+'@ "draw Roblox account window every frame"
+
+Replace-Once $editorPath @'
+        if (renderer_)
+            ImGui::MenuItem("Ambient Occlusion", nullptr, &renderer_->ssao);
+        ImGui::SetNextItemWidth(160.0f);
+'@ @'
+        if (renderer_) {
+            ImGui::MenuItem("Ambient Occlusion", nullptr, &renderer_->ssao);
+            ImGui::MenuItem("Dynamic Shadows", nullptr, &renderer_->shadows);
+            ImGui::MenuItem("Bloom", nullptr, &renderer_->bloomEnabled);
+        }
+        ImGui::SetNextItemWidth(160.0f);
+'@ "add low graphics controls to View menu"
+
+Replace-Once $editorPath @'
+void EditorApp::DrawSettings() {
+'@ @'
+static void DisconnectRobloxAccountFiles() {
+    DeleteFileA(RobloxAuthFile("roblox-account.json").c_str());
+    DeleteFileA(RobloxAuthFile("roblox-session.bin").c_str());
+    std::ofstream signedOut(RobloxAuthFile("roblox-auth-status.json"),
+                            std::ios::trunc);
+    signedOut << R"({"state":"signed_out","message":"Roblox account disconnected"})";
+}
+
+void EditorApp::DrawRobloxAuthDialog() {
+    if (!showRobloxAuthDialog_ || smokeFrame_ >= 0)
+        return;
+    if (ImGui::GetTime() >= robloxAuthPollAt_) {
+        RefreshRobloxAccount();
+        robloxAuthPollAt_ = ImGui::GetTime() + 0.5;
+    }
+
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(
+        ImVec2(vp->WorkPos.x + vp->WorkSize.x - 18.0f,
+               vp->WorkPos.y + 44.0f),
+        ImGuiCond_Appearing, ImVec2(1.0f, 0.0f));
+    ImGui::SetNextWindowSize(ImVec2(470.0f, 0.0f), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Roblox Account", &showRobloxAuthDialog_,
+                      ImGuiWindowFlags_NoDocking |
+                          ImGuiWindowFlags_NoCollapse)) {
+        ImGui::End();
+        return;
+    }
+
+    if (robloxAuthState_ == "connected" && !robloxUsername_.empty()) {
+        ImGui::TextColored(theme::kAccent, "Roblox account connected");
+        ImGui::Text("Username: %s", robloxUsername_.c_str());
+        if (!robloxDisplayName_.empty() &&
+            robloxDisplayName_ != robloxUsername_)
+            ImGui::Text("Display name: %s", robloxDisplayName_.c_str());
+        ImGui::TextDisabled("User ID: %s", robloxUserId_.c_str());
+        if (ImGui::Button("Disconnect Roblox")) {
+            DisconnectRobloxAccountFiles();
+            robloxUsername_.clear();
+            robloxDisplayName_.clear();
+            robloxUserId_.clear();
+            robloxAuthState_ = "signed_out";
+            robloxAuthMessage_ = "Roblox account disconnected.";
+        }
+    } else {
+        ImGui::TextWrapped(
+            "Connect Roblox to download cloud textures when importing "
+            ".rbxl and .rbxlx places.");
+        ImGui::Spacing();
+        if (ImGui::Button("Open Roblox OAuth App Dashboard"))
+            ShellExecuteW(nullptr, L"open",
+                          L"https://create.roblox.com/dashboard/credentials",
+                          nullptr, nullptr, SW_SHOWNORMAL);
+        ImGui::TextWrapped(
+            "Create an OAuth app in Roblox Creator Dashboard. Add these "
+            "scopes: openid, profile, legacy-asset:manage.");
+        ImGui::TextDisabled("Redirect URL:");
+        ImGui::TextWrapped("http://localhost:47231/oauth/callback");
+        ImGui::Separator();
+        ImGui::TextUnformatted("Client ID");
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::InputText("##robloxLoginClientId", robloxClientIdInput_,
+                         sizeof(robloxClientIdInput_));
+        ImGui::TextUnformatted("Client Secret");
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::InputText("##robloxLoginClientSecret", robloxClientSecretInput_,
+                         sizeof(robloxClientSecretInput_),
+                         ImGuiInputTextFlags_Password);
+        ImGui::Spacing();
+        if (robloxAuthState_ == "pending") {
+            ImGui::BeginDisabled();
+            ImGui::Button("Waiting for Roblox approval...");
+            ImGui::EndDisabled();
+        } else if (ImGui::Button("Continue with Roblox")) {
+            StartRobloxLogin();
+        }
+    }
+
+    if (!robloxAuthMessage_.empty()) {
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::TextWrapped("%s", robloxAuthMessage_.c_str());
+    }
+    ImGui::End();
+}
+
+void EditorApp::DrawSettings() {
+'@ "add visible Roblox account window"
