@@ -169,7 +169,8 @@ static bool ConvertRobloxPlace(const std::string& sourcePath,
     return true;
 }
 
-void EditorApp::DoOpenPath(const std::string& path) {"
+'@
+$doOpenMarker = "void EditorApp::DoOpenPath(const std::string& path) {"
 Replace-Once $editorPath $doOpenMarker ($helper + $doOpenMarker) "binary RBXL converter bridge"
 
 $oldImportBlock = @'
