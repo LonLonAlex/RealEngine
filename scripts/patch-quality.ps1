@@ -2,6 +2,8 @@ $ErrorActionPreference = "Stop"
 $engine = Join-Path $PSScriptRoot "..\engine"
 $editorPath = Join-Path $engine "src\editor\EditorApp.cpp"
 $editorHeaderPath = Join-Path $engine "src\editor\EditorApp.h"
+$settingsHeaderPath = Join-Path $engine "src\editor\Settings.h"
+$settingsCppPath = Join-Path $engine "src\editor\Settings.cpp"
 $guiHeaderPath = Join-Path $engine "src\core\Gui.h"
 $guiCppPath = Join-Path $engine "src\core\Gui.cpp"
 $guiRendererPath = Join-Path $engine "src\render\GuiRenderer.cpp"
@@ -516,6 +518,7 @@ Replace-Once $editorHeaderPath @'
 Replace-Once $editorPath '#include <fstream>' @'
 #include <fstream>
 #include <nlohmann/json.hpp>
+#pragma comment(lib, "Shell32.lib")
 '@ "Roblox sign-in JSON support"
 
 Replace-Once $editorPath @'
@@ -674,9 +677,7 @@ Replace-Once $editorPath @'
 
             ImGui::Spacing();
             ImGui::TextDisabled("Register this exact redirect URL in your app:");
-            ImGui::InputText("##robloxRedirect",
-                             const_cast<char*>("http://localhost:47231/oauth/callback"),
-                             1, ImGuiInputTextFlags_ReadOnly);
+            ImGui::TextWrapped("http://localhost:47231/oauth/callback");
 
             ImGui::Spacing();
             ImGui::Separator();
@@ -730,3 +731,33 @@ Replace-Once $editorPath @'
     ImGui::Separator();
 '@ "Roblox account settings UI"
 
+
+
+Replace-Once $settingsHeaderPath @'
+    float autosaveMinutes = 5.0f;
+
+    void Load(); // reads settings.json (defaults kept on any error)
+'@ @'
+    float autosaveMinutes = 5.0f;
+    std::string robloxClientId;
+
+    void Load(); // reads settings.json (defaults kept on any error)
+'@ "persist Roblox OAuth client ID"
+
+Replace-Once $settingsCppPath @'
+    if (autosaveMinutes < 1.0f || autosaveMinutes > 60.0f)
+        autosaveMinutes = 5.0f;
+'@ @'
+    if (autosaveMinutes < 1.0f || autosaveMinutes > 60.0f)
+        autosaveMinutes = 5.0f;
+    robloxClientId = j.value("robloxClientId", std::string{});
+'@ "load Roblox OAuth client ID"
+
+Replace-Once $settingsCppPath @'
+    j["autosaveMinutes"] = autosaveMinutes;
+    std::ofstream f(path, std::ios::trunc);
+'@ @'
+    j["autosaveMinutes"] = autosaveMinutes;
+    j["robloxClientId"] = robloxClientId;
+    std::ofstream f(path, std::ios::trunc);
+'@ "save Roblox OAuth client ID"
