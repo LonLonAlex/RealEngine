@@ -1475,8 +1475,14 @@ fn player_controller(
 
 fn animate_fallback_avatar(
     runtime: Res<PlayerRuntime>,
-    mut parts: Query<(&mut Transform, &CharacterLimb), With<FallbackAvatarPart>>,
-    mut visuals: Query<&mut Transform, With<PlayerVisual>>,
+    mut parts: Query<
+        (&mut Transform, &CharacterLimb),
+        (With<FallbackAvatarPart>, Without<PlayerVisual>),
+    >,
+    mut visuals: Query<
+        &mut Transform,
+        (With<PlayerVisual>, Without<FallbackAvatarPart>),
+    >,
 ) {
     if let Some(visual) = runtime.visual {
         if let Ok(mut transform) = visuals.get_mut(visual) {
