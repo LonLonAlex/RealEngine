@@ -30,6 +30,9 @@ pub struct GameObject {
     pub transparency: f32,
     pub anchored: bool,
     pub texture_asset_id: Option<String>,
+    pub normal_texture_id: Option<String>,
+    pub roughness_texture_id: Option<String>,
+    pub metalness_texture_id: Option<String>,
     pub face_textures: Vec<GameTexture>,
     pub spawn_location: bool,
 }
