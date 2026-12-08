@@ -462,6 +462,20 @@ fn build_package(path: &Path, api_key: Option<&str>, avatar_username: Option<&st
     if !scripts.is_empty() {
         warnings.push(format!("{} Luau scripts were embedded. Only the documented RealEngine runtime API is currently provided; Roblox game services and events are not fully emulated.", scripts.len()));
     }
+    let normal_map_count = objects.iter().filter(|object| object.normal_texture_id.is_some()).count();
+    if normal_map_count > 0 {
+        warnings.push(format!(
+            "{} SurfaceAppearance NormalMap assets were found and embedded when accessible, but are not yet applied because the current runtime meshes do not have generated tangent vectors.",
+            normal_map_count
+        ));
+    }
+    let face_texture_count = objects.iter().map(|object| object.face_textures.len()).sum::<usize>();
+    if face_texture_count > 0 {
+        warnings.push(format!(
+            "{} Decal/Texture face overlays were found. Face placement is approximated; Roblox Texture tiling (StudsPerTileU/V) is not yet reproduced exactly.",
+            face_texture_count
+        ));
+    }
 
     let mut package = GamePackage {
         format_version: 2,
