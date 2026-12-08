@@ -264,10 +264,12 @@ fn setup_scene(
     let axis_x_material = materials.add(StandardMaterial {
         base_color: Color::srgb(0.55, 0.20, 0.20),
         unlit: true,
+        ..default()
     });
     let axis_z_material = materials.add(StandardMaterial {
         base_color: Color::srgb(0.18, 0.30, 0.58),
         unlit: true,
+        ..default()
     });
 
     for n in -60..=60 {
@@ -1025,10 +1027,14 @@ fn editor_ui(
                 ui.columns(3, |columns| {
                     columns[0].set_min_width(150.0);
                     columns[0].label("Documents");
+                    let mut selected_script_from_list = None;
                     for (index, document) in scripts.documents.iter().enumerate() {
                         if columns[0].selectable_label(scripts.selected == Some(index), &document.name).clicked() {
-                            scripts.selected = Some(index);
+                            selected_script_from_list = Some(index);
                         }
+                    }
+                    if let Some(index) = selected_script_from_list {
+                        scripts.selected = Some(index);
                     }
 
                     if let Some(index) = scripts.selected {
