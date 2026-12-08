@@ -384,6 +384,11 @@ fn editor_ui(
                 }
 
                 ui.separator();
+                ui.label("Файл:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.project_path)
+                        .desired_width(170.0),
+                );
                 if ui.button("Сохранить").clicked() {
                     save_project = true;
                 }
