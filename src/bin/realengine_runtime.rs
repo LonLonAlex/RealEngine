@@ -388,7 +388,7 @@ fn face_transform(face: i32, half_size: Vec3) -> Transform {
         2 => (
             Vec3::new(0.0, 0.0, half_size.z + 0.006),
             Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
-            Vec3::new(half_size.x * margin, half_size.y * margin, 1.0),
+            Vec3::new(half_size.x * margin, 1.0, half_size.y * margin),
         ), // Back
         3 => (
             Vec3::new(-half_size.x - 0.006, 0.0, 0.0),
@@ -398,7 +398,7 @@ fn face_transform(face: i32, half_size: Vec3) -> Transform {
         4 => (
             Vec3::new(0.0, 0.0, -half_size.z - 0.006),
             Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
-            Vec3::new(half_size.x * margin, half_size.y * margin, 1.0),
+            Vec3::new(half_size.x * margin, 1.0, half_size.y * margin),
         ), // Front
         5 => (
             Vec3::new(0.0, -half_size.y - 0.006, 0.0),
