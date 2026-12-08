@@ -52,90 +52,204 @@ $newFilter = @'
 '@
 Replace-Once $editorPath $oldFilter $newFilter "RBXL file dialog filter"
 
+$oldPlaceDialog = @'
+static std::string PlaceFileDialog(GLFWwindow* window, bool save) {
+    char path[MAX_PATH] = {};
+    OPENFILENAMEA ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = glfwGetWin32Window(window);
+    ofn.lpstrFilter =
+        save ? "CondeCode Place (*.ccsplace)\0*.ccsplace\0All (*.*)\0*.*\0"
+             : "Places (*.ccsplace;*.rbxlx;*.rbxl)\0*.ccsplace;*.rbxlx;*.rbxl\0"
+               "CondeCode Place (*.ccsplace)\0*.ccsplace\0"
+               "Roblox XML Place (*.rbxlx)\0*.rbxlx\0"
+               "Roblox Binary Place (*.rbxl)\0*.rbxl\0All (*.*)\0*.*\0";
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = sizeof(path);
+    ofn.lpstrDefExt = "ccsplace";
+    ofn.Flags = OFN_NOCHANGEDIR |
+                (save ? OFN_OVERWRITEPROMPT
+                      : OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST);
+    BOOL ok = save ? GetSaveFileNameA(&ofn) : GetOpenFileNameA(&ofn);
+    return ok ? std::string(path) : std::string();
+}
+'@
+$newPlaceDialog = @'
+static std::string PlaceFileDialog(GLFWwindow* window, bool save) {
+    wchar_t path[MAX_PATH] = {};
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = glfwGetWin32Window(window);
+    ofn.lpstrFilter =
+        save ? L"CondeCode Place (*.ccsplace)\0*.ccsplace\0All (*.*)\0*.*\0"
+             : L"Places (*.ccsplace;*.rbxlx;*.rbxl)\0*.ccsplace;*.rbxlx;*.rbxl\0"
+               L"CondeCode Place (*.ccsplace)\0*.ccsplace\0"
+               L"Roblox XML Place (*.rbxlx)\0*.rbxlx\0"
+               L"Roblox Binary Place (*.rbxl)\0*.rbxl\0All (*.*)\0*.*\0";
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"ccsplace";
+    ofn.Flags = OFN_NOCHANGEDIR |
+                (save ? OFN_OVERWRITEPROMPT
+                      : OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST);
+    BOOL ok = save ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn);
+    return ok ? WideToUtf8(path) : std::string();
+}
+'@
+Replace-Once $editorPath $oldPlaceDialog $newPlaceDialog "Unicode-safe place file dialog"
+
+
 $helper = @'
+static std::wstring Utf8ToWide(const std::string& value) {
+    if (value.empty())
+        return {};
+    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                    value.data(), (int)value.size(),
+                                    nullptr, 0);
+    if (count <= 0)
+        return {};
+    std::wstring result((size_t)count, L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                        value.data(), (int)value.size(),
+                        result.data(), count);
+    return result;
+}
+
+static std::string WideToUtf8(const std::wstring& value) {
+    if (value.empty())
+        return {};
+    int count = WideCharToMultiByte(CP_UTF8, 0, value.data(),
+                                    (int)value.size(), nullptr, 0,
+                                    nullptr, nullptr);
+    if (count <= 0)
+        return {};
+    std::string result((size_t)count, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, value.data(), (int)value.size(),
+                        result.data(), count, nullptr, nullptr);
+    return result;
+}
+
+static std::wstring QuoteWindowsArgument(const std::wstring& value) {
+    std::wstring result = L"\"";
+    size_t slashes = 0;
+    for (wchar_t ch : value) {
+        if (ch == L'\\') {
+            ++slashes;
+        } else if (ch == L'"') {
+            result.append(slashes * 2 + 1, L'\\');
+            result.push_back(L'"');
+            slashes = 0;
+        } else {
+            result.append(slashes, L'\\');
+            slashes = 0;
+            result.push_back(ch);
+        }
+    }
+    result.append(slashes * 2, L'\\');
+    result.push_back(L'"');
+    return result;
+}
+
 static bool ConvertRobloxPlace(const std::string& sourcePath,
                               std::string& convertedPath,
                               std::string* err) {
-    char self[MAX_PATH] = {};
-    DWORD selfLength = GetModuleFileNameA(nullptr, self, MAX_PATH);
-    if (selfLength == 0 || selfLength >= MAX_PATH) {
-        if (err) *err = "cannot locate RBX2EXE executable";
+    std::wstring sourceWide = Utf8ToWide(sourcePath);
+    if (sourceWide.empty()) {
+        if (err) *err = "The selected file path is not valid UTF-8.";
         return false;
     }
 
-    std::string exeDir(self);
-    size_t slash = exeDir.find_last_of("\\/");
-    exeDir = slash == std::string::npos ? "." : exeDir.substr(0, slash);
-    std::string converterPath = exeDir + "\\RBX2RBXLX.exe";
-    if (!std::ifstream(converterPath, std::ios::binary).good()) {
+    std::vector<wchar_t> self(32768, L'\0');
+    DWORD selfLength = GetModuleFileNameW(
+        nullptr, self.data(), static_cast<DWORD>(self.size()));
+    if (selfLength == 0 || selfLength >= self.size()) {
+        if (err) *err = "cannot locate RBX2EXE executable (Windows error " +
+                        std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    std::wstring exePath(self.data(), selfLength);
+    size_t slash = exePath.find_last_of(L"\\/");
+    std::wstring exeDir = slash == std::wstring::npos
+                              ? L"."
+                              : exePath.substr(0, slash);
+    std::wstring converterPath = exeDir + L"\\RBX2RBXLX.exe";
+    if (GetFileAttributesW(converterPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
         if (err) *err = "RBX2RBXLX.exe must be beside RBX2EXE.exe";
         return false;
     }
 
-    char tempDir[MAX_PATH] = {};
-    DWORD tempLength = GetTempPathA(MAX_PATH, tempDir);
-    if (tempLength == 0 || tempLength >= MAX_PATH) {
-        if (err) *err = "cannot create a temporary import folder";
+    std::vector<wchar_t> tempDir(32768, L'\0');
+    DWORD tempLength = GetTempPathW(
+        static_cast<DWORD>(tempDir.size()), tempDir.data());
+    if (tempLength == 0 || tempLength >= tempDir.size()) {
+        if (err) *err = "cannot create a temporary import folder (Windows error " +
+                        std::to_string(GetLastError()) + ")";
         return false;
     }
 
-    char tempName[MAX_PATH] = {};
-    if (GetTempFileNameA(tempDir, "rbx", 0, tempName) == 0) {
-        if (err) *err = "cannot reserve a temporary import folder";
+    wchar_t tempName[MAX_PATH] = {};
+    if (GetTempFileNameW(tempDir.data(), L"rbx", 0, tempName) == 0) {
+        if (err) *err = "cannot reserve a temporary import folder (Windows error " +
+                        std::to_string(GetLastError()) + ")";
         return false;
     }
-    DeleteFileA(tempName);
-    if (!CreateDirectoryA(tempName, nullptr)) {
+    DeleteFileW(tempName);
+    if (!CreateDirectoryW(tempName, nullptr)) {
         if (err) *err = "cannot create temporary import folder (Windows error " +
                         std::to_string(GetLastError()) + ")";
         return false;
     }
 
-    std::string importRoot(tempName);
-    convertedPath = importRoot + "\\place.rbxlx";
-    std::string assetsDir = importRoot + "\\Assets";
-    std::string logPath = importRoot + "\\converter.log";
+    std::wstring importRoot(tempName);
+    std::wstring convertedWide = importRoot + L"\\place.rbxlx";
+    std::wstring assetsWide = importRoot + L"\\Assets";
+    std::wstring logWide = importRoot + L"\\converter.log";
 
     SECURITY_ATTRIBUTES security = {};
     security.nLength = sizeof(security);
     security.bInheritHandle = TRUE;
-    HANDLE logFile = CreateFileA(
-        logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    HANDLE logFile = CreateFileW(
+        logWide.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
         &security, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (logFile == INVALID_HANDLE_VALUE) {
         if (err) *err = "cannot create converter log (Windows error " +
                         std::to_string(GetLastError()) + ")";
         return false;
     }
-    HANDLE nullInput = CreateFileA(
-        "NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    HANDLE nullInput = CreateFileW(
+        L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
         &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (nullInput == INVALID_HANDLE_VALUE) {
+        DWORD code = GetLastError();
         CloseHandle(logFile);
-        if (err) *err = "cannot open NUL input for converter";
+        if (err) *err = "cannot open NUL input for converter (Windows error " +
+                        std::to_string(code) + ")";
         return false;
     }
 
-    std::string command = "\"" + converterPath + "\" \"" + sourcePath +
-                          "\" \"" + convertedPath + "\" \"" + assetsDir + "\"";
-    std::vector<char> commandLine(command.begin(), command.end());
-    commandLine.push_back('\0');
+    std::wstring command = QuoteWindowsArgument(converterPath) + L" " +
+                          QuoteWindowsArgument(sourceWide) + L" " +
+                          QuoteWindowsArgument(convertedWide) + L" " +
+                          QuoteWindowsArgument(assetsWide);
+    std::vector<wchar_t> commandLine(command.begin(), command.end());
+    commandLine.push_back(L'\0');
 
-    STARTUPINFOA startup = {};
+    STARTUPINFOW startup = {};
     startup.cb = sizeof(startup);
     startup.dwFlags = STARTF_USESTDHANDLES;
     startup.hStdInput = nullInput;
     startup.hStdOutput = logFile;
     startup.hStdError = logFile;
     PROCESS_INFORMATION process = {};
-    BOOL started = CreateProcessA(
+    BOOL started = CreateProcessW(
         converterPath.c_str(), commandLine.data(), nullptr, nullptr, TRUE,
         CREATE_NO_WINDOW, nullptr, exeDir.c_str(), &startup, &process);
+    DWORD createError = started ? ERROR_SUCCESS : GetLastError();
     CloseHandle(nullInput);
     CloseHandle(logFile);
     if (!started) {
         if (err) *err = "cannot start RBX2RBXLX.exe (Windows error " +
-                        std::to_string(GetLastError()) + ")";
+                        std::to_string(createError) + ")";
         return false;
     }
 
@@ -145,9 +259,11 @@ static bool ConvertRobloxPlace(const std::string& sourcePath,
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
 
+    convertedPath = WideToUtf8(convertedWide);
+    std::string logPath = WideToUtf8(logWide);
     if (exitCode != 0 ||
-        !std::ifstream(convertedPath, std::ios::binary).good()) {
-        std::ifstream logFileIn(logPath, std::ios::binary);
+        GetFileAttributesW(convertedWide.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        std::ifstream logFileIn(std::filesystem::u8path(logPath), std::ios::binary);
         std::string converterOutput(
             (std::istreambuf_iterator<char>(logFileIn)),
             std::istreambuf_iterator<char>());
@@ -165,12 +281,11 @@ static bool ConvertRobloxPlace(const std::string& sourcePath,
         return false;
     }
 
-    DeleteFileA(logPath.c_str());
+    DeleteFileW(logWide.c_str());
     return true;
 }
 
-'@
-$doOpenMarker = "void EditorApp::DoOpenPath(const std::string& path) {"
+'@$doOpenMarker = "void EditorApp::DoOpenPath(const std::string& path) {"
 Replace-Once $editorPath $doOpenMarker ($helper + $doOpenMarker) "binary RBXL converter bridge"
 
 $oldImportBlock = @'
@@ -512,5 +627,16 @@ $newR6Avatar = @'
 
 '@
 Replace-Range $characterPath "    // M63 avatar: an anatomically-proportioned mannequin" "    auto humanoid = std::static_pointer_cast<Humanoid>(" $newR6Avatar "// RBX2EXE fallback: classic six-part Roblox R6 proportions" "classic R6 fallback avatar"
+
+
+Replace-Once $importerPath '#include <cstring>' @'
+#include <cstring>
+#include <filesystem>
+'@ "importer filesystem path support"
+Replace-Once $importerPath 'std::ifstream f(path, std::ios::binary);' 'std::ifstream f(std::filesystem::u8path(path), std::ios::binary);' "Roblox XML importer Unicode path"
+Replace-Once $editorPath '        fs::path p(path);' '        fs::path p = fs::u8path(path);' "project Unicode path"
+Replace-Once $editorPath '        looseDir = p.parent_path().string();' '        looseDir = p.parent_path().u8string();' "project Unicode parent path"
+Replace-Once $editorPath '        std::string fname = p.filename().string();' '        std::string fname = p.filename().u8string();' "project Unicode file name"
+
 
 Write-Host "RBX2EXE integration patches applied."
