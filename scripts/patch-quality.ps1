@@ -488,3 +488,245 @@ Replace-Once $guiTestPath @'
 '@ "run GUI inset test"
 
 Write-Host "RBX2EXE quality patches applied."
+
+
+# ---------------------------------------------------------------------------
+# Roblox account sign-in (OAuth 2.0 authorization code + PKCE).
+# The helper handles the browser callback; only the public client ID is stored
+# in editor settings. No Roblox password, cookie, or client secret is collected.
+# ---------------------------------------------------------------------------
+
+Replace-Once $editorHeaderPath @'
+    void DrawSettings();
+    void ApplySettings(); // pushes settings_ into ImGui theme/scale/language
+'@ @'
+    void DrawSettings();
+    void StartRobloxLogin();
+    void RefreshRobloxAccount();
+    void ApplySettings(); // pushes settings_ into ImGui theme/scale/language
+    char robloxClientIdInput_[160] = {};
+    std::string robloxUsername_;
+    std::string robloxDisplayName_;
+    std::string robloxUserId_;
+    std::string robloxAuthState_;
+    std::string robloxAuthMessage_;
+    double robloxAuthPollAt_ = 0.0;
+'@ "Roblox sign-in editor state"
+
+Replace-Once $editorPath '#include <fstream>' @'
+#include <fstream>
+#include <nlohmann/json.hpp>
+'@ "Roblox sign-in JSON support"
+
+Replace-Once $editorPath @'
+    settings_.Load();
+    SetLanguage(settings_.language);
+'@ @'
+    settings_.Load();
+    strncpy_s(robloxClientIdInput_, settings_.robloxClientId.c_str(),
+              _TRUNCATE);
+    RefreshRobloxAccount();
+    SetLanguage(settings_.language);
+'@ "load saved Roblox account link"
+
+Replace-Once $editorPath @'
+void EditorApp::DrawSettings() {
+'@ @'
+static std::string RobloxAuthFile(const char* name) {
+    char localAppData[MAX_PATH] = {};
+    if (!GetEnvironmentVariableA("LOCALAPPDATA", localAppData,
+                                 sizeof(localAppData)))
+        return {};
+    return std::string(localAppData) + "\\CondeCodeStudio\\" + name;
+}
+
+void EditorApp::RefreshRobloxAccount() {
+    std::ifstream accountFile(RobloxAuthFile("roblox-account.json"));
+    if (accountFile) {
+        auto j = nlohmann::json::parse(accountFile, nullptr, false);
+        if (j.is_object()) {
+            robloxUserId_ = j.value("userId", std::string{});
+            robloxUsername_ = j.value("username", std::string{});
+            robloxDisplayName_ = j.value("displayName", std::string{});
+            if (!robloxUserId_.empty())
+                robloxAuthState_ = "connected";
+        }
+    }
+
+    std::ifstream statusFile(RobloxAuthFile("roblox-auth-status.json"));
+    if (statusFile) {
+        auto j = nlohmann::json::parse(statusFile, nullptr, false);
+        if (j.is_object()) {
+            const std::string state = j.value("state", std::string{});
+            robloxAuthState_ = state;
+            robloxAuthMessage_ = j.value("message", std::string{});
+            if (state == "connected") {
+                robloxUserId_ = j.value("userId", robloxUserId_);
+                robloxUsername_ = j.value("username", robloxUsername_);
+                robloxDisplayName_ = j.value("displayName", robloxDisplayName_);
+            } else if (state == "signed_out") {
+                robloxUserId_.clear();
+                robloxUsername_.clear();
+                robloxDisplayName_.clear();
+            }
+        }
+    }
+}
+
+void EditorApp::StartRobloxLogin() {
+    settings_.robloxClientId = robloxClientIdInput_;
+    settings_.Save();
+    if (settings_.robloxClientId.empty()) {
+        robloxAuthState_ = "error";
+        robloxAuthMessage_ = "Enter your Roblox OAuth Client ID first.";
+        return;
+    }
+
+    std::vector<wchar_t> modulePath(32768, L'\0');
+    DWORD length = GetModuleFileNameW(nullptr, modulePath.data(),
+                                      static_cast<DWORD>(modulePath.size()));
+    if (length == 0 || length >= modulePath.size()) {
+        robloxAuthState_ = "error";
+        robloxAuthMessage_ = "Cannot locate RBX2EXE.exe.";
+        return;
+    }
+    std::wstring exe(modulePath.data(), length);
+    size_t slash = exe.find_last_of(L"\\/");
+    std::wstring directory = slash == std::wstring::npos
+                                 ? L"."
+                                 : exe.substr(0, slash);
+    std::wstring helper = directory + L"\\RBX2EXEAuth.exe";
+    if (GetFileAttributesW(helper.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        robloxAuthState_ = "error";
+        robloxAuthMessage_ =
+            "RBX2EXEAuth.exe is missing. Download the latest complete build.";
+        return;
+    }
+
+    std::wstring clientId = Utf8ToWide(settings_.robloxClientId);
+    std::wstring command = QuoteWindowsArgument(helper) +
+                           L" --client-id " + QuoteWindowsArgument(clientId);
+    std::vector<wchar_t> commandLine(command.begin(), command.end());
+    commandLine.push_back(L'\0');
+
+    STARTUPINFOW startup = {};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process = {};
+    if (!CreateProcessW(helper.c_str(), commandLine.data(), nullptr, nullptr,
+                        FALSE, CREATE_NO_WINDOW, nullptr, directory.c_str(),
+                        &startup, &process)) {
+        robloxAuthState_ = "error";
+        robloxAuthMessage_ = "Could not start the Roblox sign-in helper (Windows error " +
+                             std::to_string(GetLastError()) + ").";
+        return;
+    }
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    robloxAuthState_ = "pending";
+    robloxAuthMessage_ = "Complete the Roblox sign-in in your browser.";
+    robloxAuthPollAt_ = 0.0;
+}
+
+void EditorApp::DrawSettings() {
+'@ "Roblox OAuth browser sign-in implementation"
+
+Replace-Once $editorPath '    ImGui::SetNextWindowSize(ImVec2(440.0f, 360.0f), ImGuiCond_FirstUseEver);' '    ImGui::SetNextWindowSize(ImVec2(480.0f, 420.0f), ImGuiCond_FirstUseEver);' "resize settings for Roblox sign-in tab"
+
+Replace-Once $editorPath @'
+    if (!ImGui::Begin(T("Settings"), &showSettings_,
+                      ImGuiWindowFlags_NoDocking)) {
+'@ @'
+    if (ImGui::GetTime() >= robloxAuthPollAt_) {
+        RefreshRobloxAccount();
+        robloxAuthPollAt_ = ImGui::GetTime() + 0.5;
+    }
+    if (!ImGui::Begin(T("Settings"), &showSettings_,
+                      ImGuiWindowFlags_NoDocking)) {
+'@ "poll Roblox sign-in result"
+
+Replace-Once $editorPath @'
+        ImGui::EndTabBar();
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+'@ @'
+        if (ImGui::BeginTabItem("Roblox")) {
+            ImGui::Spacing();
+            ImGui::TextWrapped(
+                "Connect your Roblox account using the official Roblox sign-in page. "
+                "RBX2EXE never asks for your password or browser cookies.");
+            ImGui::Spacing();
+            ImGui::TextUnformatted("Roblox OAuth Client ID");
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputText("##robloxClientId", robloxClientIdInput_,
+                             sizeof(robloxClientIdInput_));
+            if (ImGui::Button("Save Client ID")) {
+                settings_.robloxClientId = robloxClientIdInput_;
+                settings_.Save();
+                robloxAuthMessage_ = "Client ID saved.";
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Open Roblox app credentials"))
+                ShellExecuteW(nullptr, L"open",
+                              L"https://create.roblox.com/dashboard/credentials",
+                              nullptr, nullptr, SW_SHOWNORMAL);
+
+            ImGui::Spacing();
+            ImGui::TextDisabled("Register this exact redirect URL in your app:");
+            ImGui::InputText("##robloxRedirect",
+                             const_cast<char*>("http://localhost:47231/oauth/callback"),
+                             1, ImGuiInputTextFlags_ReadOnly);
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            if (robloxAuthState_ == "connected" && !robloxUsername_.empty()) {
+                ImGui::TextColored(theme::kText, "Connected to Roblox");
+                ImGui::Text("Username: %s", robloxUsername_.c_str());
+                if (!robloxDisplayName_.empty() &&
+                    robloxDisplayName_ != robloxUsername_)
+                    ImGui::Text("Display name: %s",
+                                robloxDisplayName_.c_str());
+                ImGui::TextDisabled("User ID: %s", robloxUserId_.c_str());
+            } else if (robloxAuthState_ == "pending") {
+                ImGui::TextUnformatted("Waiting for Roblox sign-in...");
+            } else {
+                ImGui::TextUnformatted("No Roblox account connected.");
+            }
+
+            if (robloxAuthState_ != "pending") {
+                if (ImGui::Button("Login with Roblox"))
+                    StartRobloxLogin();
+            } else {
+                ImGui::BeginDisabled();
+                ImGui::Button("Waiting for Roblox...");
+                ImGui::EndDisabled();
+            }
+            if (robloxAuthState_ == "connected") {
+                ImGui::SameLine();
+                if (ImGui::Button("Disconnect")) {
+                    DeleteFileA(RobloxAuthFile("roblox-account.json").c_str());
+                    std::ofstream signedOut(
+                        RobloxAuthFile("roblox-auth-status.json"),
+                        std::ios::trunc);
+                    signedOut << R"({"state":"signed_out","message":"Roblox account disconnected"})";
+                    robloxUsername_.clear();
+                    robloxDisplayName_.clear();
+                    robloxUserId_.clear();
+                    robloxAuthState_ = "signed_out";
+                    robloxAuthMessage_ = "Roblox account disconnected.";
+                }
+            }
+            if (!robloxAuthMessage_.empty()) {
+                ImGui::Spacing();
+                ImGui::TextWrapped("%s", robloxAuthMessage_.c_str());
+            }
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+'@ "Roblox account settings UI"
+
