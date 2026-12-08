@@ -31,10 +31,20 @@ try {
     }
 
     Write-Host ""
-    Write-Host "Roblox texture downloads now require an Open Cloud API key for many assets."
-    Write-Host "Create a key with legacy-asset:manage scope and access permission to the source assets."
+    Write-Host "Optional: enter a Roblox username to embed that account's 3D avatar and accessories."
+    Write-Host "The username is only used during compilation. Avatar 3D returns a static mesh, not Roblox skeleton animations."
+    $avatarUsername = Read-Host "Roblox username (leave blank to use the fallback R6 avatar)"
+    if (-not [string]::IsNullOrWhiteSpace($avatarUsername)) {
+        $env:RE_ROBLOX_USERNAME = $avatarUsername.Trim()
+    } else {
+        Remove-Item Env:RE_ROBLOX_USERNAME -ErrorAction SilentlyContinue
+    }
+
+    Write-Host ""
+    Write-Host "Roblox asset downloads need an Open Cloud key with legacy-asset:manage and access to the assets."
+    Write-Host "For a 3D avatar, also enable Thumbnails: Read on the same key."
     Write-Host "Paste the key below. Input is hidden and the key is not written to the project or EXE."
-    $secureKey = Read-Host "Roblox Open Cloud API key (press Enter to skip texture download)" -AsSecureString
+    $secureKey = Read-Host "Roblox Open Cloud API key (press Enter to skip avatar and texture downloads)" -AsSecureString
     $pointer = [IntPtr]::Zero
     try {
         if ($secureKey.Length -gt 0) {
@@ -62,6 +72,7 @@ try {
     }
     finally {
         Remove-Item Env:RE_ASSET_API_KEY -ErrorAction SilentlyContinue
+        Remove-Item Env:RE_ROBLOX_USERNAME -ErrorAction SilentlyContinue
         if ($pointer -ne [IntPtr]::Zero) {
             [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer)
         }
