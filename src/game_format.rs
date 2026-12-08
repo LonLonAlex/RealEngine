@@ -78,6 +78,16 @@ pub struct GameScript {
     pub source: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GameAvatar {
+    pub username: String,
+    pub user_id: u64,
+    pub obj: String,
+    pub mtl: String,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Resource)]
 pub struct GamePackage {
     pub format_version: u32,
@@ -85,6 +95,7 @@ pub struct GamePackage {
     pub objects: Vec<GameObject>,
     pub gui: Vec<GameGuiElement>,
     pub scripts: Vec<GameScript>,
+    pub avatar: Option<GameAvatar>,
     pub embedded_textures: HashMap<String, String>,
     pub warnings: Vec<String>,
 }
