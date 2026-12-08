@@ -933,6 +933,7 @@ fn main() {
         .init_resource::<RuntimeCameraState>()
         .init_resource::<RuntimeUiState>()
         .init_resource::<RuntimeTextureHandles>()
+        .init_resource::<RuntimeScriptCallbacks>()
         .init_resource::<RuntimeScriptLog>()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
