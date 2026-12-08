@@ -5,9 +5,9 @@ use bevy::{
     window::PrimaryWindow,
 };
 use bevy_egui::{egui, EguiContexts, EguiPlugin};
-use bevy::render::mesh::Indices;
-use bevy::render::render_asset::RenderAssetUsages;
-use bevy::render::render_resource::{Extent3d, PrimitiveTopology, TextureDimension, TextureFormat};
+use bevy::asset::RenderAssetUsages;
+use bevy::render::mesh::{Indices, PrimitiveTopology};
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use mlua::{Lua, MultiValue, Value};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -215,10 +215,14 @@ struct PlayerController;
 #[derive(Component)]
 struct FallbackAvatarPart;
 
+#[derive(Component)]
+struct PlayerVisual;
+
 #[derive(Resource, Default)]
 struct PlayerRuntime {
     receiver: Option<Mutex<Receiver<Result<DownloadedRobloxAvatar, String>>>>,
     root: Option<Entity>,
+    visual: Option<Entity>,
     velocity: Vec3,
     grounded: bool,
     walk_phase: f32,
@@ -1286,7 +1290,7 @@ fn spawn_runtime_fallback_avatar(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
-) -> Entity {
+) -> (Entity, Entity) {
     let root = commands
         .spawn((
             PlayerController,
@@ -1294,6 +1298,14 @@ fn spawn_runtime_fallback_avatar(
             Name::new("Player"),
         ))
         .id();
+    let visual = commands
+        .spawn((
+            PlayerVisual,
+            Transform::IDENTITY,
+            Name::new("AvatarVisual"),
+        ))
+        .id();
+    commands.entity(visual).set_parent(root);
 
     let parts = [
         ("Head", ObjectKind::Sphere, Vec3::new(0.0, 3.65, 0.0), Vec3::splat(0.46), [0.88, 0.66, 0.48, 1.0], LimbRole::Head),
@@ -1323,10 +1335,10 @@ fn spawn_runtime_fallback_avatar(
                 Name::new(format!("Player_{name}")),
             ))
             .id();
-        commands.entity(child).set_parent(root);
+        commands.entity(child).set_parent(visual);
     }
 
-    root
+    (root, visual)
 }
 
 fn apply_avatar_download(
@@ -1358,7 +1370,7 @@ fn apply_avatar_download(
 
     match result {
         Ok(avatar) => {
-            let Some(root) = runtime.root else {
+            let Some(visual) = runtime.visual else {
                 return;
             };
             for entity in &placeholders {
@@ -1367,7 +1379,7 @@ fn apply_avatar_download(
 
             match spawn_downloaded_avatar(
                 &mut commands,
-                root,
+                visual,
                 &avatar,
                 &mut meshes,
                 &mut materials,
@@ -1460,7 +1472,23 @@ fn animate_fallback_avatar(
     time: Res<Time>,
     runtime: Res<PlayerRuntime>,
     mut parts: Query<(&mut Transform, &CharacterLimb), With<FallbackAvatarPart>>,
+    mut visuals: Query<&mut Transform, With<PlayerVisual>>,
 ) {
+    if let Some(visual) = runtime.visual {
+        if let Ok(mut transform) = visuals.get_mut(visual) {
+            transform.translation.y = if runtime.moving {
+                (runtime.walk_phase * 2.0).sin().abs() * 0.045
+            } else {
+                0.0
+            };
+            transform.rotation = if runtime.moving {
+                Quat::from_rotation_z((runtime.walk_phase * 2.0).sin() * 0.012)
+            } else {
+                Quat::IDENTITY
+            };
+        }
+    }
+
     if !runtime.moving {
         for (mut transform, limb) in &mut parts {
             transform.rotation = limb.base_rotation;
@@ -2311,6 +2339,7 @@ fn editor_ui(
                         if let Some(root) = player_runtime.root.take() {
                             commands.entity(root).despawn_recursive();
                         }
+                        player_runtime.visual = None;
                         player_runtime.receiver = None;
                         player_runtime.velocity = Vec3::ZERO;
                         player_runtime.grounded = false;
@@ -2657,8 +2686,10 @@ fn editor_ui(
         if let Some(old_root) = player_runtime.root.take() {
             commands.entity(old_root).despawn_recursive();
         }
-        let root = spawn_runtime_fallback_avatar(&mut commands, &mut meshes, &mut materials);
+        let (root, visual) =
+            spawn_runtime_fallback_avatar(&mut commands, &mut meshes, &mut materials);
         player_runtime.root = Some(root);
+        player_runtime.visual = Some(visual);
 
         orbit.focus = Vec3::new(0.0, 2.5, 0.0);
         orbit.distance = 12.0;
