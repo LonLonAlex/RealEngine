@@ -54,6 +54,7 @@ struct RuntimeTextureHandles(HashMap<String, Handle<Image>>);
 #[derive(Resource)]
 struct RuntimeUiState {
     nickname: String,
+    started: bool,
     show_settings: bool,
     text_inputs: HashMap<usize, String>,
     last_action: String,
@@ -62,12 +63,16 @@ impl Default for RuntimeUiState {
     fn default() -> Self {
         Self {
             nickname: "Player".to_string(),
+            started: false,
             show_settings: false,
             text_inputs: HashMap::new(),
             last_action: String::new(),
         }
     }
 }
+
+#[derive(Resource, Default)]
+struct RuntimeScriptCallbacks(Arc<Mutex<HashMap<String, String>>>);
 
 #[derive(Resource, Default)]
 struct RuntimeScriptLog {
