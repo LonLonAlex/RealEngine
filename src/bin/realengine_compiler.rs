@@ -445,22 +445,37 @@ fn texture_cache_dir() -> PathBuf {
 fn request_with_rate_limit(
     client: &reqwest::blocking::Client,
     url: &str,
+    api_key: Option<&str>,
 ) -> Result<reqwest::blocking::Response, String> {
-    for attempt in 0..5u32 {
-        let response = client.get(url).header("Accept", "application/json, image/*, */*").send()
-            .map_err(|e| format!("request failed: {e}"))?;
+    for attempt in 0..6u32 {
+        let mut request = client
+            .get(url)
+            .header("Accept", "application/json, image/*, */*");
+        if let Some(key) = api_key.filter(|value| !value.trim().is_empty()) {
+            request = request.header("x-api-key", key.trim());
+        }
+        let response = request.send().map_err(|e| format!("request failed: {e}"))?;
         if response.status().as_u16() == 429 {
-            let retry_after = response.headers().get(reqwest::header::RETRY_AFTER)
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(2u64.saturating_pow(attempt + 1));
-            if attempt == 4 {
-                return Err("Roblox rate-limited this asset after 5 attempts (HTTP 429). Try compiling later.".to_string());
+                .unwrap_or_else(|| 2u64.saturating_pow(attempt + 1));
+            drop(response);
+            if attempt == 5 {
+                return Err("Roblox returned HTTP 429 on all six attempts. Stop compiling for a while and try again later.".to_string());
             }
-            let wait = retry_after.clamp(2, 45);
-            println!("  Roblox returned 429; waiting {wait}s before retry...");
+            let wait = retry_after.clamp(2, 60);
+            println!("  Roblox returned HTTP 429; waiting {wait}s (attempt {}/{})...", attempt + 1, 6);
             thread::sleep(Duration::from_secs(wait));
             continue;
+        }
+        if response.status().as_u16() == 401 {
+            return Err("HTTP 401 Unauthorized. The Open Cloud API key is missing/invalid or does not have legacy-asset:manage access.".to_string());
+        }
+        if response.status().as_u16() == 403 {
+            return Err("HTTP 403 Forbidden. Check the key's legacy-asset:manage scope and the asset access permissions.".to_string());
         }
         if !response.status().is_success() {
             return Err(format!("HTTP {} from {}", response.status(), url));
@@ -474,31 +489,50 @@ fn download_texture(
     client: &reqwest::blocking::Client,
     asset_id: &str,
     cache_dir: &Path,
+    api_key: &str,
 ) -> Result<Vec<u8>, String> {
     let cache_file = cache_dir.join(format!("{asset_id}.image"));
     if let Ok(bytes) = fs::read(&cache_file) {
-        if image::load_from_memory(&bytes).is_ok() {
+        if !bytes.is_empty()
+            && bytes.len() <= MAX_TEXTURE_BYTES
+            && image::load_from_memory(&bytes).is_ok()
+        {
             return Ok(bytes);
         }
     }
 
-    let metadata_url = format!("https://assetdelivery.roblox.com/v2/assetId/{asset_id}");
-    let metadata_response = request_with_rate_limit(client, &metadata_url)?;
+    // Roblox's unauthenticated Asset Delivery endpoints now return 401 for many assets.
+    // Use the documented Open Cloud endpoint and API key instead of hammering legacy URLs.
+    let metadata_url = format!("https://apis.roblox.com/asset-delivery-api/v1/assetId/{asset_id}");
+    let metadata_response = request_with_rate_limit(client, &metadata_url, Some(api_key))?;
     let metadata: serde_json::Value = metadata_response.json()
-        .map_err(|e| format!("invalid Asset Delivery JSON: {e}"))?;
-    let locations = metadata.get("locations").and_then(serde_json::Value::as_array)
-        .ok_or_else(|| "Asset Delivery response did not contain locations".to_string())?;
+        .map_err(|e| format!("invalid authenticated Asset Delivery JSON: {e}"))?;
 
-    let mut last_error = "Asset Delivery returned no usable CDN location".to_string();
-    for location in locations {
-        let Some(url) = location.get("location").and_then(serde_json::Value::as_str)
-            .or_else(|| location.as_str()) else {
-            continue;
-        };
+    let mut locations = Vec::<String>::new();
+    if let Some(location) = metadata.get("location").and_then(serde_json::Value::as_str) {
+        locations.push(location.to_string());
+    }
+    if let Some(items) = metadata.get("locations").and_then(serde_json::Value::as_array) {
+        for item in items {
+            if let Some(location) = item.get("location").and_then(serde_json::Value::as_str)
+                .or_else(|| item.as_str())
+            {
+                locations.push(location.to_string());
+            }
+        }
+    }
+    if locations.is_empty() {
+        return Err("Authenticated Asset Delivery returned no download location. Verify this asset is accessible to the API key.".to_string());
+    }
+
+    let mut last_error = "Roblox returned no usable CDN location".to_string();
+    for url in locations {
         if !url.starts_with("https://") {
+            last_error = "Roblox returned a non-HTTPS download location".to_string();
             continue;
         }
-        let response = request_with_rate_limit(client, url)?;
+        // The signed temporary CDN location is authorized by its URL; do not send the API key to a CDN host.
+        let response = request_with_rate_limit(client, &url, None)?;
         let mut limited = response.take(MAX_TEXTURE_BYTES as u64 + 1);
         let mut bytes = Vec::new();
         limited.read_to_end(&mut bytes).map_err(|e| format!("CDN read failed: {e}"))?;
@@ -507,10 +541,10 @@ fn download_texture(
             continue;
         }
         if image::load_from_memory(&bytes).is_err() {
-            last_error = "CDN response is not a supported image".to_string();
+            last_error = "CDN response is not a supported image; asset may not be a raster image".to_string();
             continue;
         }
-        let _ = fs::write(&cache_file, &bytes);
+        fs::write(&cache_file, &bytes).map_err(|e| format!("cannot write texture cache: {e}"))?;
         return Ok(bytes);
     }
     Err(last_error)
