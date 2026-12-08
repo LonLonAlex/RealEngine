@@ -1207,7 +1207,9 @@ fn material_texture_bytes<'a>(
             .trim_end_matches(".jpg")
             .trim_end_matches(".jpeg");
         if let Some((_, bytes)) = textures.iter().find(|(hash, _)| {
-            hash == reference || hash.ends_with(reference) || reference.ends_with(hash)
+            hash.as_str() == reference.as_str()
+                || hash.ends_with(reference.as_str())
+                || reference.as_str().ends_with(hash.as_str())
         }) {
             return Some(bytes);
         }
