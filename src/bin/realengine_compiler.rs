@@ -444,6 +444,7 @@ fn build_package(path: &Path, api_key: Option<&str>, avatar_username: Option<&st
         warnings,
     };
 
+    let cache_dir = texture_cache_dir();
     if !texture_ids.is_empty() {
         if let Some(api_key) = api_key.filter(|key| !key.trim().is_empty()) {
             println!("Found {} unique texture/image assets. Downloading sequentially through authenticated Roblox Open Cloud Asset Delivery...", texture_ids.len());
@@ -453,7 +454,6 @@ fn build_package(path: &Path, api_key: Option<&str>, avatar_username: Option<&st
                 .user_agent("RealEngineCompiler/0.2")
                 .build()
                 .map_err(|e| format!("Cannot create HTTP client: {e}"))?;
-            let cache_dir = texture_cache_dir();
             fs::create_dir_all(&cache_dir).map_err(|e| format!("Cannot create texture cache: {e}"))?;
 
             let mut ids: Vec<_> = texture_ids.into_iter().collect();
@@ -576,10 +576,10 @@ fn request_with_rate_limit(
             continue;
         }
         if response.status().as_u16() == 401 {
-            return Err("HTTP 401 Unauthorized. The Open Cloud API key is missing/invalid or does not have legacy-asset:manage access.".to_string());
+            return Err("HTTP 401 Unauthorized. The Open Cloud API key is invalid or does not have permission for this Roblox endpoint.".to_string());
         }
         if response.status().as_u16() == 403 {
-            return Err("HTTP 403 Forbidden. Check the key's legacy-asset:manage scope and the asset access permissions.".to_string());
+            return Err("HTTP 403 Forbidden. Check the API key scope and the asset/endpoint access permissions.".to_string());
         }
         if !response.status().is_success() {
             return Err(format!("HTTP {} from {}", response.status(), url));
