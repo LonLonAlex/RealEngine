@@ -865,28 +865,39 @@ fn game_gui(
                     let edit_rect = rect.shrink(4.0);
                     ui.put(edit_rect, egui::TextEdit::singleline(value).desired_width(edit_rect.width()));
                 } else if !element.text.is_empty() {
-                    let anchor = match (element.text_x_alignment, element.text_y_alignment) {
-                        (1, 0) => egui::Align2::CENTER_TOP,
-                        (1, 2) => egui::Align2::CENTER_BOTTOM,
-                        (2, 0) => egui::Align2::RIGHT_TOP,
-                        (2, 2) => egui::Align2::RIGHT_BOTTOM,
-                        (2, _) => egui::Align2::RIGHT_CENTER,
-                        (1, _) => egui::Align2::CENTER_CENTER,
-                        (_, 0) => egui::Align2::LEFT_TOP,
-                        (_, 2) => egui::Align2::LEFT_BOTTOM,
-                        _ => egui::Align2::LEFT_CENTER,
+                    let text_color = egui_color(element.text_color, 1.0 - element.text_transparency);
+                    let wrap_width = (rect.width() - 10.0).max(8.0);
+                    let mut font_size = element.text_size.clamp(6.0, 128.0);
+
+                    if element.text_scaled {
+                        let probe = ui.painter().layout_no_wrap(
+                            element.text.clone(),
+                            egui::FontId::proportional(font_size),
+                            text_color,
+                        );
+                        let horizontal_fit = wrap_width / probe.size().x.max(1.0);
+                        let vertical_fit = (rect.height() - 8.0).max(8.0) / probe.size().y.max(1.0);
+                        font_size = (font_size * horizontal_fit.min(vertical_fit)).clamp(6.0, 128.0);
+                    }
+
+                    let font = egui::FontId::proportional(font_size);
+                    let galley = if element.text_wrapped {
+                        ui.painter().layout(element.text.clone(), font, text_color, wrap_width)
+                    } else {
+                        ui.painter().layout_no_wrap(element.text.clone(), font, text_color)
                     };
-                    let pos = egui::pos2(
-                        match element.text_x_alignment { 1 => rect.center().x, 2 => rect.right() - 5.0, _ => rect.left() + 5.0 },
-                        match element.text_y_alignment { 0 => rect.top() + 5.0, 2 => rect.bottom() - 5.0, _ => rect.center().y },
-                    );
-                    ui.painter().text(
-                        pos,
-                        anchor,
-                        &element.text,
-                        egui::FontId::proportional(element.text_size),
-                        egui_color(element.text_color, 1.0 - element.text_transparency),
-                    );
+                    let text_size = galley.size();
+                    let x = match element.text_x_alignment {
+                        1 => rect.center().x - text_size.x * 0.5,
+                        2 => rect.right() - 5.0 - text_size.x,
+                        _ => rect.left() + 5.0,
+                    };
+                    let y = match element.text_y_alignment {
+                        0 => rect.top() + 5.0,
+                        2 => rect.bottom() - 5.0 - text_size.y,
+                        _ => rect.center().y - text_size.y * 0.5,
+                    };
+                    ui.painter().galley(egui::pos2(x, y), galley, text_color);
                 }
 
                 if is_button && response.clicked() {
