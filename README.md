@@ -43,11 +43,13 @@ Create an OAuth app in the Roblox Creator Dashboard. For the app configuration:
       http://localhost:47231/oauth/callback
 
 Paste both the app's **Client ID** and **Client Secret** into the RBX2EXE Roblox
-Account window, then click **Continue with Roblox**. The app secret is passed
-to the local helper over a private pipe; the helper stores the OAuth session
-(including the secret and refresh token) encrypted with Windows DPAPI. The
-secret is not written to `settings.json` or exposed in the helper command line.
-RBX2EXE never asks for or stores your Roblox password or browser cookies.
+Account window, then click **Continue with Roblox**. The initial authorization
+uses PKCE: the authorization-code exchange sends the code verifier and omits the
+client secret. The secret is kept only for the refresh-token endpoint. It is
+passed to the local helper over a private pipe and stored with the refresh token
+encrypted using Windows DPAPI. It is not written to `settings.json` or exposed
+in the helper command line. RBX2EXE never asks for or stores your Roblox
+password or browser cookies.
 
 Roblox keeps new OAuth apps in private mode for testing, with a limit of 10
 unique users; public distribution requires Roblox review. See the [Roblox OAuth
