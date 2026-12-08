@@ -786,7 +786,11 @@ fn player_input(
 
 fn animate_player(
     state: Res<RuntimePlayerState>,
-    mut limbs: Query<(&mut Transform, &RuntimeLimb)>,
+    mut limbs: Query<(&mut Transform, &RuntimeLimb), Without<RuntimeAvatarVisual>>,
+    mut avatar_visuals: Query<
+        &mut Transform,
+        (With<RuntimeAvatarVisual>, Without<RuntimeLimb>),
+    >,
 ) {
     let swing = state.walk_phase.sin() * 0.55;
     for (mut transform, limb) in &mut limbs {
@@ -798,6 +802,19 @@ fn animate_player(
             _ => 0.0,
         };
         transform.rotation = limb.base_rotation * Quat::from_rotation_x(if state.moving { angle } else { 0.0 });
+    }
+
+    for mut transform in &mut avatar_visuals {
+        transform.translation.y = if state.moving {
+            (state.walk_phase * 2.0).sin().abs() * 0.035
+        } else {
+            0.0
+        };
+        transform.rotation = if state.moving {
+            Quat::from_rotation_z((state.walk_phase * 2.0).sin() * 0.012)
+        } else {
+            Quat::IDENTITY
+        };
     }
 }
 
@@ -903,6 +920,11 @@ fn game_gui(
     let screen = ctx.screen_rect();
 
     if !ui_state.started {
+        if ui_state.nickname == "Player" {
+            if let Some(avatar) = package.avatar.as_ref() {
+                ui_state.nickname = avatar.username.clone();
+            }
+        }
         egui::Area::new(egui::Id::new("runtime_start_screen"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
