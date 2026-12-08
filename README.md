@@ -2,7 +2,7 @@
 
 RealEngine — самостоятельный 3D-редактор и runtime для Windows. Цель проекта — переносить часть содержимого Roblox place в собственную игру RealEngine и собирать её в отдельный `.exe`. Это не Roblox Player и не полная копия Roblox Engine.
 
-## RealEngine 0.7.0
+## RealEngine 0.8.0
 
 В репозитории есть три Windows-приложения:
 
