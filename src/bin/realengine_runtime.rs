@@ -506,13 +506,30 @@ fn egui_color(color: [f32; 4], opacity: f32) -> egui::Color32 {
     )
 }
 
-fn gui_rect(element: &game_format::GameGuiElement, parent: egui::Rect) -> egui::Rect {
+fn gui_size(element: &game_format::GameGuiElement, parent: egui::Rect) -> egui::Vec2 {
     let parent_size = parent.size();
-    let width = (element.size[0] * parent_size.x + element.size[1]).max(0.0);
-    let height = (element.size[2] * parent_size.y + element.size[3]).max(0.0);
-    let x = parent.left() + element.position[0] * parent_size.x + element.position[1] - element.anchor_point[0] * width;
-    let y = parent.top() + element.position[2] * parent_size.y + element.position[3] - element.anchor_point[1] * height;
-    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, height))
+    egui::vec2(
+        (element.size[0] * parent_size.x + element.size[1]).max(0.0),
+        (element.size[2] * parent_size.y + element.size[3]).max(0.0),
+    )
+}
+
+fn gui_rect(element: &game_format::GameGuiElement, parent: egui::Rect) -> egui::Rect {
+    let size = gui_size(element, parent);
+    let x = parent.left() + element.position[0] * parent.width() + element.position[1] - element.anchor_point[0] * size.x;
+    let y = parent.top() + element.position[2] * parent.height() + element.position[3] - element.anchor_point[1] * size.y;
+    egui::Rect::from_min_size(egui::pos2(x, y), size)
+}
+
+fn gui_content_rect(rect: egui::Rect, element: &game_format::GameGuiElement) -> egui::Rect {
+    let left = element.padding[0] * rect.width() + element.padding[1];
+    let top = element.padding[2] * rect.height() + element.padding[3];
+    let right = element.padding[4] * rect.width() + element.padding[5];
+    let bottom = element.padding[6] * rect.height() + element.padding[7];
+    egui::Rect::from_min_max(
+        egui::pos2(rect.left() + left, rect.top() + top),
+        egui::pos2((rect.right() - right).max(rect.left() + left), (rect.bottom() - bottom).max(rect.top() + top)),
+    )
 }
 
 
@@ -576,21 +593,97 @@ fn game_gui(
         return;
     }
 
-    let mut rectangles = Vec::<egui::Rect>::with_capacity(package.gui.len());
-    let mut active = Vec::<bool>::with_capacity(package.gui.len());
+    let mut children_by_parent = vec![Vec::<usize>::new(); package.gui.len()];
+    for (child_index, element) in package.gui.iter().enumerate() {
+        if let Some(parent_index) = element.parent_index {
+            if let Some(children) = children_by_parent.get_mut(parent_index) {
+                children.push(child_index);
+            }
+        }
+    }
+
+    let mut rectangles = vec![screen; package.gui.len()];
+    let mut active = vec![false; package.gui.len()];
+    let mut layout_rects = vec![None::<egui::Rect>; package.gui.len()];
+
     for (index, element) in package.gui.iter().enumerate() {
         if element.is_screen_gui {
-            rectangles.push(screen);
-            active.push(element.enabled);
-            continue;
+            rectangles[index] = screen;
+            active[index] = element.enabled;
+        } else {
+            let outer_parent = element.parent_index
+                .and_then(|parent| rectangles.get(parent).copied())
+                .unwrap_or(screen);
+            let parent_content = element.parent_index
+                .and_then(|parent| package.gui.get(parent).map(|p| gui_content_rect(outer_parent, p)))
+                .unwrap_or(screen);
+            let parent_active = element.parent_index
+                .map(|parent| active.get(parent).copied().unwrap_or(true))
+                .unwrap_or(true);
+            let visible = parent_active && element.visible && parent_content.is_positive();
+            rectangles[index] = layout_rects[index].unwrap_or_else(|| gui_rect(element, parent_content));
+            active[index] = visible;
         }
-        let parent = element.parent_index
-            .and_then(|parent| rectangles.get(parent).copied())
-            .unwrap_or(screen);
-        let parent_active = element.parent_index.map(|parent| active.get(parent).copied().unwrap_or(true)).unwrap_or(true);
-        let visible = parent_active && element.visible && parent.is_positive();
-        rectangles.push(gui_rect(element, parent));
-        active.push(visible);
+
+        // UIListLayout overrides direct children's Position with sequential layout,
+        // keeping UDim2 sizing and parent UIPadding intact.
+        if element.layout_mode == 1 || element.layout_mode == 2 {
+            let parent_content = gui_content_rect(rectangles[index], element);
+            let mut children = children_by_parent[index].clone();
+            children.sort_by_key(|child| (package.gui[*child].layout_order, *child));
+            let sizes: Vec<egui::Vec2> = children
+                .iter()
+                .map(|child| gui_size(&package.gui[*child], parent_content))
+                .collect();
+            let gap = element.layout_padding[0] * if element.layout_mode == 1 {
+                parent_content.height()
+            } else {
+                parent_content.width()
+            } + element.layout_padding[1];
+            if element.layout_mode == 1 {
+                let total = sizes.iter().map(|size| size.y).sum::<f32>()
+                    + gap * children.len().saturating_sub(1) as f32;
+                let start_y = parent_content.top() + match element.layout_vertical_alignment {
+                    1 => (parent_content.height() - total) * 0.5,
+                    2 => parent_content.height() - total,
+                    _ => 0.0,
+                };
+                let mut cursor_y = start_y;
+                for (child, size) in children.iter().zip(sizes.iter()) {
+                    let x = parent_content.left() + match element.layout_horizontal_alignment {
+                        1 => (parent_content.width() - size.x) * 0.5,
+                        2 => parent_content.width() - size.x,
+                        _ => 0.0,
+                    };
+                    layout_rects[*child] = Some(egui::Rect::from_min_size(
+                        egui::pos2(x, cursor_y),
+                        *size,
+                    ));
+                    cursor_y += size.y + gap;
+                }
+            } else {
+                let total = sizes.iter().map(|size| size.x).sum::<f32>()
+                    + gap * children.len().saturating_sub(1) as f32;
+                let start_x = parent_content.left() + match element.layout_horizontal_alignment {
+                    1 => (parent_content.width() - total) * 0.5,
+                    2 => parent_content.width() - total,
+                    _ => 0.0,
+                };
+                let mut cursor_x = start_x;
+                for (child, size) in children.iter().zip(sizes.iter()) {
+                    let y = parent_content.top() + match element.layout_vertical_alignment {
+                        1 => (parent_content.height() - size.y) * 0.5,
+                        2 => parent_content.height() - size.y,
+                        _ => 0.0,
+                    };
+                    layout_rects[*child] = Some(egui::Rect::from_min_size(
+                        egui::pos2(cursor_x, y),
+                        *size,
+                    ));
+                    cursor_x += size.x + gap;
+                }
+            }
+        }
     }
 
     let mut draw_order: Vec<usize> = (0..package.gui.len()).collect();
