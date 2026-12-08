@@ -31,7 +31,7 @@ Roblox ограничил неавторизованное скачивание 
 
 `https://apis.roblox.com/asset-delivery-api/v1/assetId/{assetId}`
 
-Создай API key в [Roblox Creator Hub](https://create.roblox.com/dashboard/credentials), включи scope **legacy-asset:manage** и добавь доступ к тем ассетам, которые нужно скачать. Ключ вводится в PowerShell как скрытый ввод; он передаётся компилятору через временную переменную окружения и удаляется после сборки. Официальное описание endpoint и требований: [Roblox Assets API](https://create.roblox.com/docs/cloud/reference/features/assets) и [Assets usage guide](https://create.roblox.com/docs/cloud/guides/usage-assets).
+Создай API key в [Roblox Creator Hub](https://create.roblox.com/dashboard/credentials), включи scope **legacy-asset:manage** и добавь доступ к тем ассетам, которые нужно скачать. Для получения 3D-аватара этим же ключом дополнительно включи **Thumbnails: Read**. Ключ вводится в PowerShell как скрытый ввод; он передаётся компилятору через временную переменную окружения и удаляется после сборки. Официальное описание endpoint и требований: [Roblox Assets API](https://create.roblox.com/docs/cloud/reference/features/assets) и [Assets usage guide](https://create.roblox.com/docs/cloud/guides/usage-assets).
 
 Компилятор скачивает ассеты по одному, уважает `Retry-After`, делает повторные попытки после HTTP 429 и прекращает пакет запросов при общей ошибке авторизации/лимита, чтобы не долбить Roblox десятками бесполезных запросов. Успешные изображения кэшируются в `%LOCALAPPDATA%\\RealEngine\\CompilerTextureCache` и встраиваются в `Game.exe`. Если API key пустой или не имеет доступа к ассету, игра всё равно собирается, но недоступная текстура не появится.
 
@@ -55,13 +55,13 @@ Roblox ограничил неавторизованное скачивание 
 - Иерархию `ScreenGui` и вложенных GuiObject.
 - `Position`, `Size` (UDim2), `AnchorPoint`.
 - `Visible`, `Enabled`, `DisplayOrder`, `ZIndex`.
-- Фон, прозрачность, рамку, текст, цвет текста, размер текста и базовое выравнивание.
+- Фон, прозрачность, рамку, текст, цвет текста, размер текста, выравнивание, TextWrapped и TextScaled.
 - Изображения ImageLabel/ImageButton, если ассет доступен для скачивания.
 - Нажатия TextButton/ImageButton и ввод в TextBox в базовом runtime UI.
 
-При старте игры открывается стартовое окно с выбором отображаемого ника. Это локальное игровое имя, а не проверка Roblox-аккаунта и не загрузка его аватара. После запуска клавиша **F1** открывает настройки runtime: изменение ника, дистанция камеры и Luau output. Колесо мыши тоже меняет zoom, ПКМ + мышь вращает камеру. UIListLayout (вертикальный/горизонтальный список), UIPadding, UICorner и UIStroke переводятся в соответствующие runtime-настройки.
+При старте игры открывается окно выбора отображаемого ника. Если аватар был встроен при компиляции, поле по умолчанию заполняется его Roblox username. Это поле меняет имя над игроком, но не переключает аватар на другой Roblox-аккаунт. После запуска клавиша **F1** открывает настройки runtime: изменение ника, дистанция камеры и Luau output. Колесо мыши тоже меняет zoom, ПКМ + мышь вращает камеру. UIListLayout (вертикальный/горизонтальный список), UIPadding, UICorner и UIStroke переводятся в соответствующие runtime-настройки.
 
-**Пока не воспроизводятся один-в-один:** UIGridLayout, UIGradient, UIScale, точные Roblox-шрифты и RichText, сложные ScreenGui safe-area правила, адаптивное поведение каждого UI класса, сложные анимации интерфейса и Roblox GUI-события. Поворот GUI и часть свойств также пока не переносятся. UIListLayout поддерживает обычное вертикальное/горизонтальное расположение, но не все варианты Roblox sorting/wrapping. В таких случаях компилятор выводит предупреждения, а не утверждает, что интерфейс полностью совместим.
+**Пока не воспроизводятся один-в-один:** UIGridLayout, UIGradient, UIScale, ScrollingFrame scrolling, VideoFrame, ViewportFrame, точные Roblox-шрифты и RichText, сложные ScreenGui safe-area правила, адаптивное поведение каждого UI класса и сложные анимации интерфейса. GUI Rotation пока не отображается. UIListLayout поддерживает обычное вертикальное/горизонтальное расположение, но не все варианты Roblox sorting/wrapping. В таких случаях компилятор выводит предупреждения, а не утверждает, что интерфейс полностью совместим.
 
 ### Luau
 
