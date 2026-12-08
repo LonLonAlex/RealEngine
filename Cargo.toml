@@ -9,6 +9,14 @@ license = "MIT"
 name = "RealEngine"
 path = "src/main.rs"
 
+[[bin]]
+name = "realengine-compiler"
+path = "src/bin/realengine_compiler.rs"
+
+[[bin]]
+name = "realengine-runtime"
+path = "src/bin/realengine_runtime.rs"
+
 [dependencies]
 bevy = "0.15.3"
 bevy_egui = "0.31.1"
@@ -21,3 +29,4 @@ rbx_xml = "3.0.1"
 rbx_binary = "3.0.1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga", "webp"] }
+base64 = "0.22"
