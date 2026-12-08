@@ -179,6 +179,13 @@ fn read_int(instance: &rbx_dom_weak::Instance, property: &str, fallback: i32) ->
     }
 }
 
+fn read_udim(instance: &rbx_dom_weak::Instance, property: &str, fallback: [f32; 2]) -> [f32; 2] {
+    match instance.properties.get(&ustr(property)) {
+        Some(Variant::UDim(value)) => [value.scale, value.offset as f32],
+        _ => fallback,
+    }
+}
+
 fn read_udim2(instance: &rbx_dom_weak::Instance, property: &str, fallback: [f32; 4]) -> [f32; 4] {
     match instance.properties.get(&ustr(property)) {
         Some(Variant::UDim2(value)) => [
