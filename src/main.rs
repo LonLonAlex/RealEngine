@@ -601,8 +601,8 @@ fn viewport_interaction(
     if !context.wants_keyboard_input() {
         if keyboard.just_pressed(KeyCode::Digit1) { state.tool = TransformTool::Select; }
         if keyboard.just_pressed(KeyCode::Digit2) { state.tool = TransformTool::Move; }
-        if keyboard.just_pressed(KeyCode::Digit3) { state.tool = TransformTool::Scale; }
-        if keyboard.just_pressed(KeyCode::Digit4) { state.tool = TransformTool::Rotate; }
+        if keyboard.just_pressed(KeyCode::Digit3) { state.tool = TransformTool::Rotate; }
+        if keyboard.just_pressed(KeyCode::Digit4) { state.tool = TransformTool::Scale; }
         if keyboard.just_pressed(KeyCode::Escape) { drag.active = false; }
     }
 
