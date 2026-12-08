@@ -1081,3 +1081,135 @@ void EditorApp::DrawRobloxAuthDialog() {
 
 void EditorApp::DrawSettings() {
 '@ "add visible Roblox account window"
+
+
+
+# ---------------------------------------------------------------------------
+# GPU low-load defaults for large imported places.
+# Shadows and bloom remain user-toggleable in View, but are off by default.
+# ---------------------------------------------------------------------------
+
+Replace-Once $sceneRendererHeaderPath 'inline constexpr int kMaxLights = 16;' 'inline constexpr int kMaxLights = 8;' "cap expensive per-pixel dynamic lights"
+Replace-Once $sceneRendererHeaderPath 'bool ssao = false;' @'
+bool ssao = false;
+    bool shadows = false;
+    bool bloomEnabled = false;
+'@ "low-load render defaults"
+
+Replace-Once $sceneRendererPath '#define MAX_LIGHTS 16' '#define MAX_LIGHTS 8' "match shader light limit"
+Replace-Once $sceneRendererPath 'uniform sampler2D uShadowMap;' @'
+uniform sampler2D uShadowMap;
+uniform int uShadowsEnabled;
+'@ "add shadow shader toggle"
+Replace-Once $sceneRendererPath @'
+float shadowFactor(vec3 n) {
+    vec3 proj = vLightSpace.xyz / vLightSpace.w;
+'@ @'
+float shadowFactor(vec3 n) {
+    if (uShadowsEnabled == 0) return 1.0;
+    vec3 proj = vLightSpace.xyz / vLightSpace.w;
+'@ "skip shadow sampling when shadows are disabled"
+Replace-Once $sceneRendererPath @'
+    // 5x5 PCF (M53): softer, less aliased contact edges than the 3x3 kernel.
+    vec2 texel = 1.0 / vec2(textureSize(uShadowMap, 0));
+    for (int x = -2; x <= 2; ++x)
+        for (int y = -2; y <= 2; ++y) {
+            float d = texture(uShadowMap, proj.xy + vec2(x, y) * texel).r;
+            lit += proj.z - bias > d ? 0.0 : 1.0;
+        }
+    return lit / 25.0;
+'@ @'
+    // 3x3 PCF: lower bandwidth than the old 5x5 kernel.
+    vec2 texel = 1.0 / vec2(textureSize(uShadowMap, 0));
+    for (int x = -1; x <= 1; ++x)
+        for (int y = -1; y <= 1; ++y) {
+            float d = texture(uShadowMap, proj.xy + vec2(x, y) * texel).r;
+            lit += proj.z - bias > d ? 0.0 : 1.0;
+        }
+    return lit / 9.0;
+'@ "reduce shadow PCF taps from 25 to 9"
+
+Replace-Once $sceneRendererPath '    RenderShadowPass(lightVP, items);' @'
+    if (shadows) {
+        RenderShadowPass(lightVP, items);
+    } else {
+        // Keep the depth map fully lit while avoiding a full-scene shadow pass.
+        glBindFramebuffer(GL_FRAMEBUFFER, shadowFbo_);
+        glViewport(0, 0, kShadowSize, kShadowSize);
+        glClearDepth(1.0);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+'@ "skip full-scene shadow rendering in low-load mode"
+
+Replace-Once $sceneRendererPath '    litShader_.SetInt("uShadowMap", 1);' @'
+    litShader_.SetInt("uShadowMap", 1);
+    litShader_.SetInt("uShadowsEnabled", shadows ? 1 : 0);
+'@ "set shadow toggle for individual shader"
+Replace-Once $sceneRendererPath '    litInstShader_.SetInt("uShadowMap", 1);' @'
+    litInstShader_.SetInt("uShadowMap", 1);
+    litInstShader_.SetInt("uShadowsEnabled", shadows ? 1 : 0);
+'@ "set shadow toggle for instanced shader"
+
+Replace-Once $sceneRendererPath @'
+    // Bright pass: HDR scene -> bloom[0] (half res).
+    bloomFbo_[0].Bind();
+    glClear(GL_COLOR_BUFFER_BIT);
+    brightShader_.Use();
+    brightShader_.SetInt("uScene", 0);
+    glBindTexture(GL_TEXTURE_2D, fbo_.ColorTexture());
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    // Separable gaussian ping-pong (2 iterations).
+    blurShader_.Use();
+    blurShader_.SetInt("uTex", 0);
+    bool src = 0;
+    for (int i = 0; i < 4; ++i) {
+        Framebuffer& dst = bloomFbo_[!src];
+        dst.Bind();
+        glClear(GL_COLOR_BUFFER_BIT);
+        if (i % 2 == 0)
+            blurShader_.SetVec2("uDir", {1.0f / float(bw), 0.0f});
+        else
+            blurShader_.SetVec2("uDir", {0.0f, 1.0f / float(bh)});
+        glBindTexture(GL_TEXTURE_2D, bloomFbo_[src].ColorTexture());
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        src = !src;
+    }
+'@ @'
+    bool src = 0;
+    if (bloomEnabled) {
+        // Bright pass: HDR scene -> bloom[0] (half res).
+        bloomFbo_[0].Bind();
+        glClear(GL_COLOR_BUFFER_BIT);
+        brightShader_.Use();
+        brightShader_.SetInt("uScene", 0);
+        glBindTexture(GL_TEXTURE_2D, fbo_.ColorTexture());
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        // Separable gaussian ping-pong (2 iterations).
+        blurShader_.Use();
+        blurShader_.SetInt("uTex", 0);
+        for (int i = 0; i < 4; ++i) {
+            Framebuffer& dst = bloomFbo_[!src];
+            dst.Bind();
+            glClear(GL_COLOR_BUFFER_BIT);
+            if (i % 2 == 0)
+                blurShader_.SetVec2("uDir", {1.0f / float(bw), 0.0f});
+            else
+                blurShader_.SetVec2("uDir", {0.0f, 1.0f / float(bh)});
+            glBindTexture(GL_TEXTURE_2D, bloomFbo_[src].ColorTexture());
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            src = !src;
+        }
+    } else {
+        // A black bloom texture keeps the composite shader path unchanged.
+        bloomFbo_[0].Bind();
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+'@ "skip bright pass and blur when bloom is disabled"
+
+Replace-Once $sceneRendererPath '    compositeShader_.SetFloat("uBloomStrength", bloom);' '    compositeShader_.SetFloat("uBloomStrength", bloomEnabled ? bloom : 0.0f);' "disable bloom contribution in low-load mode"
+
+Replace-Once $sceneRendererPath '    return vnoise(p) * 0.55 + vnoise(p * 2.13) * 0.28 +\n           vnoise(p * 4.41) * 0.17;' '    return vnoise(p);' "reduce procedural material noise octaves"
