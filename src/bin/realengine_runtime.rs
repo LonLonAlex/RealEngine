@@ -386,6 +386,58 @@ fn face_transform(face: i32) -> Transform {
     Transform { translation, rotation, scale: Vec3::splat(1.002) }
 }
 
+fn sample_gray(
+    image: Option<&image::RgbaImage>,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    fallback: u8,
+) -> u8 {
+    let Some(image) = image else {
+        return fallback;
+    };
+    if image.width() == 0 || image.height() == 0 || width == 0 || height == 0 {
+        return fallback;
+    }
+    let sx = ((x as u64 * image.width() as u64) / width as u64)
+        .min(image.width().saturating_sub(1) as u64) as u32;
+    let sy = ((y as u64 * image.height() as u64) / height as u64)
+        .min(image.height().saturating_sub(1) as u64) as u32;
+    image.get_pixel(sx, sy)[0]
+}
+
+fn make_metallic_roughness_image(
+    roughness: Option<&image::RgbaImage>,
+    metalness: Option<&image::RgbaImage>,
+) -> Option<Image> {
+    let source = roughness.or(metalness)?;
+    let width = source.width().min(2048).max(1);
+    let height = source.height().min(2048).max(1);
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+
+    for y in 0..height {
+        for x in 0..width {
+            // Bevy/glTF convention: G = roughness, B = metallic.
+            let rough = sample_gray(roughness, x, y, width, height, 255);
+            let metal = sample_gray(metalness, x, y, width, height, 0);
+            rgba.extend_from_slice(&[255, rough, metal, 255]);
+        }
+    }
+
+    Some(Image::new(
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        rgba,
+        TextureFormat::Rgba8Unorm,
+        default(),
+    ))
+}
+
 fn setup_game(
     mut commands: Commands,
     package: Res<GamePackage>,
@@ -416,7 +468,9 @@ fn setup_game(
         Name::new("Runtime fallback ground"),
     ));
 
-    // Decode every image once and share its GPU handle between all materials and GUI elements.
+    // Decode every image once. Keep CPU pixels for packing Roblox's separate
+    // roughness/metalness maps, while sharing sRGB handles for color and GUI maps.
+    let mut decoded_images = HashMap::<String, image::RgbaImage>::new();
     for (asset_id, encoded) in &package.embedded_textures {
         let Ok(bytes) = BASE64.decode(encoded) else { continue; };
         let Ok(decoded) = image::load_from_memory(&bytes) else { continue; };
@@ -428,15 +482,22 @@ fn setup_game(
                 depth_or_array_layers: 1,
             },
             TextureDimension::D2,
-            rgba.into_raw(),
+            rgba.clone().into_raw(),
             TextureFormat::Rgba8UnormSrgb,
             default(),
         ));
         texture_handles.0.insert(asset_id.clone(), texture);
+        decoded_images.insert(asset_id.clone(), rgba);
     }
 
+    let mut metallic_roughness_cache =
+        HashMap::<(Option<String>, Option<String>), Handle<Image>>::new();
+
     let mut mesh_cache = HashMap::<u8, Handle<Mesh>>::new();
-    let mut material_cache = HashMap::<([u8; 4], Option<String>), Handle<StandardMaterial>>::new();
+    let mut material_cache = HashMap::<
+        ([u8; 4], Option<String>, Option<String>, Option<String>),
+        Handle<StandardMaterial>,
+    >::new();
     let mut decal_material_cache = HashMap::<String, Handle<StandardMaterial>>::new();
     let decal_mesh = meshes.add(Plane3d::default().mesh().size(2.0, 2.0));
 
@@ -453,7 +514,15 @@ fn setup_game(
 
         let color_key = object.color.map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8);
         let texture_key = object.texture_asset_id.clone();
-        let material_key = (color_key, texture_key.clone());
+        let normal_key = object.normal_texture_id.clone();
+        let roughness_key = object.roughness_texture_id.clone();
+        let metalness_key = object.metalness_texture_id.clone();
+        let material_key = (
+            color_key,
+            texture_key.clone(),
+            roughness_key.clone(),
+            metalness_key.clone(),
+        );
         let material = if let Some(existing) = material_cache.get(&material_key) {
             existing.clone()
         } else {
@@ -464,8 +533,8 @@ fn setup_game(
                     object.color[2],
                     object.color[3],
                 ),
-                perceptual_roughness: 0.72,
-                metallic: 0.0,
+                perceptual_roughness: if roughness_key.is_some() { 1.0 } else { 0.72 },
+                metallic: if metalness_key.is_some() { 1.0 } else { 0.0 },
                 alpha_mode: if object.transparency > 0.0 { AlphaMode::Blend } else { AlphaMode::Opaque },
                 ..default()
             };
@@ -474,6 +543,28 @@ fn setup_game(
                     material.base_color_texture = Some(texture.clone());
                 }
             }
+            if roughness_key.is_some() || metalness_key.is_some() {
+                let map_key = (roughness_key.clone(), metalness_key.clone());
+                let packed = if let Some(existing) = metallic_roughness_cache.get(&map_key) {
+                    existing.clone()
+                } else {
+                    let roughness = roughness_key.as_ref().and_then(|id| decoded_images.get(id));
+                    let metalness = metalness_key.as_ref().and_then(|id| decoded_images.get(id));
+                    if let Some(packed_image) = make_metallic_roughness_image(roughness, metalness) {
+                        let handle = images.add(packed_image);
+                        metallic_roughness_cache.insert(map_key, handle.clone());
+                        handle
+                    } else {
+                        Handle::default()
+                    }
+                };
+                if packed != Handle::default() {
+                    material.metallic_roughness_texture = Some(packed);
+                }
+            }
+            // Normal maps are downloaded and embedded, but the current primitive
+            // and proxy meshes do not yet carry generated tangent vectors.
+            let _normal_map_is_embedded = normal_key;
             let handle = materials.add(material);
             material_cache.insert(material_key, handle.clone());
             handle
