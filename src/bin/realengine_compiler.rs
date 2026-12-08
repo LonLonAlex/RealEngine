@@ -297,7 +297,7 @@ fn build_package(path: &Path, api_key: Option<&str>) -> Result<GamePackage, Stri
                 display_order,
                 visible: read_bool(instance, "Visible", true),
                 background_color: read_color(instance, "BackgroundColor3", [0.0, 0.0, 0.0, 1.0]),
-                background_transparency: read_float(instance, "BackgroundTransparency", if matches!(class, "Frame" | "ScrollingFrame") { 0.0 } else { 1.0 }).clamp(0.0, 1.0),
+                background_transparency: read_float(instance, "BackgroundTransparency", if matches!(class, "Frame" | "ScrollingFrame" | "TextButton" | "TextBox" | "CanvasGroup") { 0.0 } else { 1.0 }).clamp(0.0, 1.0),
                 border_color: read_color(instance, "BorderColor3", [0.1, 0.1, 0.1, 1.0]),
                 border_size: read_int(instance, "BorderSizePixel", 1).max(0) as f32,
                 text: read_gui_string(instance, "Text"),
