@@ -438,15 +438,9 @@ Replace-Once $editorPath @'
 
 # Keep legacy GUI tests in their intended full-screen coordinate mode. The
 # default-inset behavior is checked separately.
-Replace-Once $guiTestPath @'
-    auto screen = Make<ScreenGui>("ScreenGui", nullptr);
-
-    // Scale+offset+anchor: centered 200x100 frame on an 800x600 screen.
-'@ @'
+Replace-Once $guiTestPath '    auto screen = Make<ScreenGui>("ScreenGui", nullptr);' @'
     auto screen = Make<ScreenGui>("ScreenGui", nullptr);
     screen->ignoreGuiInset = true;
-
-    // Scale+offset+anchor: centered 200x100 frame on an 800x600 screen.
 '@ "preserve full-screen GUI layout test coordinates"
 
 Replace-Once $guiTestPath @'
