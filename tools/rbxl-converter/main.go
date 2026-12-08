@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/robloxapi/rbxfile"
 	"github.com/robloxapi/rbxfile/rbxl"
 	"github.com/robloxapi/rbxfile/rbxlx"
@@ -71,10 +73,51 @@ func run(args []string) error {
 	}
 	defer input.Close()
 
+	// Recent Roblox Studio builds may store RBXL chunks as Zstandard frames.
+	// The pinned rbxfile decoder understands LZ4, so normalize only ZSTD
+	// chunks to raw chunks before handing the stream to that decoder.
+	var decoderInput io.Reader = input
+	var normalizedFile *os.File
+	if inputExt == ".rbxl" {
+		normalizedFile, err = os.CreateTemp("", "rbx2exe-rbxl-*.rbxl")
+		if err != nil {
+			return fmt.Errorf("create RBXL normalization file: %w", err)
+		}
+		zstdChunks, normalizeErr := normalizeRBXLZstd(input, normalizedFile)
+		if normalizeErr != nil {
+			name := normalizedFile.Name()
+			_ = normalizedFile.Close()
+			_ = os.Remove(name)
+			return fmt.Errorf("normalize RBXL compression: %w", normalizeErr)
+		}
+		if zstdChunks > 0 {
+			if _, err := normalizedFile.Seek(0, io.SeekStart); err != nil {
+				name := normalizedFile.Name()
+				_ = normalizedFile.Close()
+				_ = os.Remove(name)
+				return fmt.Errorf("rewind normalized RBXL: %w", err)
+			}
+			decoderInput = normalizedFile
+			defer func() {
+				name := normalizedFile.Name()
+				_ = normalizedFile.Close()
+				_ = os.Remove(name)
+			}()
+			fmt.Fprintf(os.Stderr, "RBXL: decompressed %d Zstandard-compressed chunk(s).\n", zstdChunks)
+		} else {
+			name := normalizedFile.Name()
+			_ = normalizedFile.Close()
+			_ = os.Remove(name)
+			if _, err := input.Seek(0, io.SeekStart); err != nil {
+				return fmt.Errorf("rewind original RBXL: %w", err)
+			}
+		}
+	}
+
 	var root *rbxfile.Root
 	var warnings error
 	if inputExt == ".rbxl" {
-		root, warnings, err = (rbxl.Decoder{Mode: rbxl.Place}).Decode(input)
+		root, warnings, err = (rbxl.Decoder{Mode: rbxl.Place}).Decode(decoderInput)
 	} else {
 		root, warnings, err = (rbxlx.Decoder{}).Decode(input)
 	}
@@ -136,6 +179,128 @@ func run(args []string) error {
 	fmt.Printf("Imported %s -> %s (%d root instance(s))\n",
 		inputPath, outputPath, len(root.Instances))
 	return nil
+}
+
+
+// normalizeRBXLZstd rewrites Zstandard-compressed RBXL chunks as uncompressed
+// chunks. Existing LZ4-compressed and already-uncompressed chunks are copied
+// unchanged, allowing the legacy rbxfile decoder to parse the resulting file.
+func normalizeRBXLZstd(input io.Reader, output io.Writer) (int, error) {
+	fileMagic := []byte("<roblox!")
+	var signature [8]byte
+	if _, err := io.ReadFull(input, signature[:]); err != nil {
+		return 0, fmt.Errorf("read file signature: %w", err)
+	}
+	if !bytes.Equal(signature[:], fileMagic) {
+		if _, err := output.Write(signature[:]); err != nil {
+			return 0, err
+		}
+		_, err := io.Copy(output, input)
+		return 0, err
+	}
+
+	var restOfHeader [24]byte
+	if _, err := io.ReadFull(input, restOfHeader[:]); err != nil {
+		return 0, fmt.Errorf("read 32-byte RBXL header: %w", err)
+	}
+	if _, err := output.Write(signature[:]); err != nil {
+		return 0, err
+	}
+	if _, err := output.Write(restOfHeader[:]); err != nil {
+		return 0, err
+	}
+
+	zstdMagic := []byte{0x28, 0xB5, 0x2F, 0xFD}
+	zstdChunks := 0
+	offset := int64(32)
+
+	for {
+		var chunkHeader [16]byte
+		n, err := io.ReadFull(input, chunkHeader[:])
+		if err == io.EOF && n == 0 {
+			break
+		}
+		if err != nil {
+			return zstdChunks, fmt.Errorf("read chunk header at byte %d: %w", offset, err)
+		}
+
+		chunkName := string(chunkHeader[:4])
+		compressedLength := binary.LittleEndian.Uint32(chunkHeader[4:8])
+		uncompressedLength := binary.LittleEndian.Uint32(chunkHeader[8:12])
+
+		if compressedLength == 0 {
+			if _, err := output.Write(chunkHeader[:]); err != nil {
+				return zstdChunks, err
+			}
+			if _, err := io.CopyN(output, input, int64(uncompressedLength)); err != nil {
+				return zstdChunks, fmt.Errorf("copy uncompressed %q chunk at byte %d: %w", chunkName, offset, err)
+			}
+			offset += 16 + int64(uncompressedLength)
+			continue
+		}
+
+		prefixLength := int64(4)
+		if int64(compressedLength) < prefixLength {
+			prefixLength = int64(compressedLength)
+		}
+		var prefix [4]byte
+		if _, err := io.ReadFull(input, prefix[:int(prefixLength)]); err != nil {
+			return zstdChunks, fmt.Errorf("read compressed %q chunk prefix at byte %d: %w", chunkName, offset, err)
+		}
+
+		isZSTD := prefixLength == 4 && bytes.Equal(prefix[:], zstdMagic)
+		if !isZSTD {
+			if _, err := output.Write(chunkHeader[:]); err != nil {
+				return zstdChunks, err
+			}
+			if _, err := output.Write(prefix[:int(prefixLength)]); err != nil {
+				return zstdChunks, err
+			}
+			remaining := int64(compressedLength) - prefixLength
+			if _, err := io.CopyN(output, input, remaining); err != nil {
+				return zstdChunks, fmt.Errorf("copy LZ4 %q chunk at byte %d: %w", chunkName, offset, err)
+			}
+			offset += 16 + int64(compressedLength)
+			continue
+		}
+
+		// A zero compressed length tells rbxfile that the bytes are already
+		// decompressed. The uncompressed length field remains unchanged.
+		normalizedHeader := chunkHeader
+		binary.LittleEndian.PutUint32(normalizedHeader[4:8], 0)
+		if _, err := output.Write(normalizedHeader[:]); err != nil {
+			return zstdChunks, err
+		}
+
+		remaining := &io.LimitedReader{
+			R: input,
+			N: int64(compressedLength) - prefixLength,
+		}
+		frame := io.MultiReader(bytes.NewReader(prefix[:int(prefixLength)]), remaining)
+		decoder, err := zstd.NewReader(frame, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			return zstdChunks, fmt.Errorf("initialize Zstandard decoder for %q chunk at byte %d: %w", chunkName, offset, err)
+		}
+		written, decodeErr := io.Copy(output, decoder)
+		decoder.Close()
+		if decodeErr != nil {
+			return zstdChunks, fmt.Errorf("decompress Zstandard %q chunk at byte %d: %w", chunkName, offset, decodeErr)
+		}
+		if written != int64(uncompressedLength) {
+			return zstdChunks, fmt.Errorf(
+				"Zstandard %q chunk at byte %d expanded to %d bytes; header declares %d",
+				chunkName, offset, written, uncompressedLength,
+			)
+		}
+		if _, err := io.Copy(io.Discard, remaining); err != nil {
+			return zstdChunks, fmt.Errorf("finish reading Zstandard %q chunk at byte %d: %w", chunkName, offset, err)
+		}
+
+		zstdChunks++
+		offset += 16 + int64(compressedLength)
+	}
+
+	return zstdChunks, nil
 }
 
 func copyDirectory(source, destination string) error {

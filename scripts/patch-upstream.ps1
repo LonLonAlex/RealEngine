@@ -12,6 +12,10 @@ if (-not (Test-Path $editorPath)) {
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 function Replace-Once([string]$Path, [string]$Old, [string]$New, [string]$Description) {
+    if ([string]::IsNullOrEmpty($Old)) {
+        throw "Cannot apply '$Description': replacement source block is empty."
+    }
+    Write-Host "Applying '$Description'..."
     $text = [System.IO.File]::ReadAllText($Path)
     if ($text.Contains($New)) { return }
     if (-not $text.Contains($Old)) {
