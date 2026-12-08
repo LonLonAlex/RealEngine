@@ -1216,3 +1216,19 @@ Replace-Once $sceneRendererPath @'
     return vnoise(p) * 0.55 + vnoise(p * 2.13) * 0.28 +
            vnoise(p * 4.41) * 0.17;
 '@ '    return vnoise(p);' "reduce procedural material noise octaves"
+
+
+Replace-Once $editorPath @'
+    robloxAuthState_ = "pending";
+    robloxAuthMessage_ =
+        "Roblox sign-in opened in your browser. Approve access there.";
+'@ @'
+    {
+        std::ofstream pendingStatus(
+            RobloxAuthFile("roblox-auth-status.json"), std::ios::trunc);
+        pendingStatus << R"({"state":"pending","message":"Waiting for Roblox authorization in your browser."})";
+    }
+    robloxAuthState_ = "pending";
+    robloxAuthMessage_ =
+        "Roblox sign-in opened in your browser. Approve access there.";
+'@ "write pending OAuth state before helper starts"
