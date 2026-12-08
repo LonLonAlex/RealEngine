@@ -134,7 +134,7 @@ $oldImportBlock = @'
             debugPhysicsBinding_.Clear();
             game_ = imported;
             placePath_.clear(); // force Save As to the native format
-            DetectProject(path);
+            DetectProject("");
             outputLog_.push_back(
                 {LuauHost::OutputEntry::Print,
                  "Imported " + path + " (" +
@@ -182,7 +182,7 @@ $newImportBlock = @'
             debugPhysicsBinding_.Clear();
             game_ = imported;
             placePath_.clear(); // force Save As to the native format
-            DetectProject("");
+            DetectProject(path);
             outputLog_.push_back(
                 {LuauHost::OutputEntry::Print,
                  "Imported " + path + " (" +
