@@ -515,24 +515,6 @@ fn gui_rect(element: &game_format::GameGuiElement, parent: egui::Rect) -> egui::
     egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, height))
 }
 
-fn text_alignment(x: i32, y: i32) -> (egui::Align2, egui::Pos2) {
-    let horizontal = match x {
-        1 => egui::Align::Center,
-        2 => egui::Align::Max,
-        _ => egui::Align::Min,
-    };
-    let vertical = match y {
-        0 => egui::Align::Min,
-        2 => egui::Align::Max,
-        _ => egui::Align::Center,
-    };
-    let anchor = egui::Align2([horizontal, vertical]);
-    let offset = egui::pos2(
-        match x { 1 => 0.0, 2 => -5.0, _ => 5.0 },
-        match y { 0 => 5.0, 2 => -5.0, _ => 0.0 },
-    );
-    (anchor, offset)
-}
 
 fn game_gui(
     mut contexts: EguiContexts,
@@ -639,19 +621,18 @@ fn game_gui(
                     egui::Id::new(("roblox_gui_element", index)),
                     if is_button { egui::Sense::click() } else { egui::Sense::hover() },
                 );
-                let painter = ui.painter();
-
                 if element.background_transparency < 1.0 {
                     let mut fill = egui_color(element.background_color, 1.0 - element.background_transparency);
                     if is_button && response.hovered() {
                         fill = egui_color(element.background_color, (1.0 - element.background_transparency) * 0.82);
                     }
-                    painter.rect_filled(rect, 0.0, fill);
+                    ui.painter().rect_filled(rect, 0.0, fill);
                 }
 
                 if element.border_size > 0.0 {
                     let border = egui_color(element.border_color, 0.85);
                     let width = element.border_size.clamp(0.5, 6.0);
+                    let painter = ui.painter();
                     painter.line_segment([rect.left_top(), rect.right_top()], egui::Stroke::new(width, border));
                     painter.line_segment([rect.right_top(), rect.right_bottom()], egui::Stroke::new(width, border));
                     painter.line_segment([rect.right_bottom(), rect.left_bottom()], egui::Stroke::new(width, border));
@@ -660,7 +641,7 @@ fn game_gui(
 
                 if let Some(asset_id) = element.image_asset_id.as_ref() {
                     if let Some(texture) = texture_ids.get(asset_id) {
-                        painter.image(
+                        ui.painter().image(
                             *texture,
                             rect,
                             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
@@ -674,7 +655,6 @@ fn game_gui(
                     let edit_rect = rect.shrink(4.0);
                     ui.put(edit_rect, egui::TextEdit::singleline(value).desired_width(edit_rect.width()));
                 } else if !element.text.is_empty() {
-                    let (alignment, offset) = text_alignment(element.text_x_alignment, element.text_y_alignment);
                     let anchor = match (element.text_x_alignment, element.text_y_alignment) {
                         (1, 0) => egui::Align2::CENTER_TOP,
                         (1, 2) => egui::Align2::CENTER_BOTTOM,
@@ -690,9 +670,7 @@ fn game_gui(
                         match element.text_x_alignment { 1 => rect.center().x, 2 => rect.right() - 5.0, _ => rect.left() + 5.0 },
                         match element.text_y_alignment { 0 => rect.top() + 5.0, 2 => rect.bottom() - 5.0, _ => rect.center().y },
                     );
-                    let _ = alignment;
-                    let _ = offset;
-                    painter.text(
+                    ui.painter().text(
                         pos,
                         anchor,
                         &element.text,
