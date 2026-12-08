@@ -22,7 +22,7 @@
 
 Текущая версия переносит стандартные BasePart-подобные объекты, их Position/CFrame, Size, Color и Anchored. `Part` поддерживает Block, Ball и Cylinder. Исходники `Script`, `LocalScript` и `ModuleScript` копируются в Script Editor как Luau-документы.
 
-Ограничения импорта: MeshPart и UnionOperation пока показываются как блоки-прокси без исходной геометрии; Terrain, текстуры, эффекты, UI, constraints, joints, модели/папки и полная иерархия пока не воспроизводятся один-в-один. Roblox API (`game`, `workspace`, Services, RemoteEvents и т. п.) не является совместимым API RealEngine, поэтому перенесённые скрипты нужно адаптировать.
+Ограничения импорта: MeshPart, UnionOperation, WedgePart, CornerWedgePart, TrussPart, SpawnLocation и Seat пока показываются как блоки-прокси без исходной геометрии; Terrain, текстуры, эффекты, UI, constraints, joints, модели/папки и полная иерархия пока не воспроизводятся один-в-один. Roblox API (`game`, `workspace`, Services, RemoteEvents и т. п.) не является совместимым API RealEngine, поэтому перенесённые скрипты нужно адаптировать.
 
 После импорта сохрани сцену как `.realproj`. **Текущий workflow собирает редактор RealEngine.exe; отдельная упаковка импортированной игры в самостоятельный Game.exe — следующий этап и пока не реализована.**
 
