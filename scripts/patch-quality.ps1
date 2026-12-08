@@ -658,8 +658,11 @@ Replace-Once $editorPath @'
         if (ImGui::BeginTabItem("Roblox")) {
             ImGui::Spacing();
             ImGui::TextWrapped(
-                "Connect your Roblox account using the official Roblox sign-in page. "
-                "RBX2EXE never asks for your password or browser cookies.");
+                "Sign in on Roblox's official website. RBX2EXE requests profile "
+                "and Asset Delivery access so it can download permitted cloud textures. "
+                "It never asks for your password or browser cookies.");
+            ImGui::TextDisabled(
+                "The OAuth app must include openid, profile and legacy-asset:manage.");
             ImGui::Spacing();
             ImGui::TextUnformatted("Roblox OAuth Client ID");
             ImGui::SetNextItemWidth(-1.0f);
@@ -708,6 +711,7 @@ Replace-Once $editorPath @'
                 ImGui::SameLine();
                 if (ImGui::Button("Disconnect")) {
                     DeleteFileA(RobloxAuthFile("roblox-account.json").c_str());
+                    DeleteFileA(RobloxAuthFile("roblox-session.bin").c_str());
                     std::ofstream signedOut(
                         RobloxAuthFile("roblox-auth-status.json"),
                         std::ios::trunc);
