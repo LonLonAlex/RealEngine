@@ -597,15 +597,19 @@ fn run() -> Result<(), String> {
     if !runtime.is_file() {
         return Err(format!("Runtime executable does not exist: {}", runtime.display()));
     }
-    if output.exists() && fs::canonicalize(&output).ok() == fs::canonicalize(&runtime).ok() {
-        return Err("Output path must not overwrite RealEngineRuntime.exe.".to_string());
+    let input_canonical = fs::canonicalize(&input).ok();
+    let runtime_canonical = fs::canonicalize(&runtime).ok();
+    let output_canonical = fs::canonicalize(&output).ok();
+    if output_canonical.is_some() && (output_canonical == runtime_canonical || output_canonical == input_canonical) {
+        return Err("Output path must not overwrite the runtime executable or source place/model.".to_string());
     }
 
-    println!("RealEngine Compiler 0.1");
+    let api_key = env::var("RE_ASSET_API_KEY").ok();
+    println!("RealEngine Compiler 0.2");
     println!("Importing: {}", input.display());
-    let package = build_package(&input)?;
-    println!("Scene: {} objects, {} GUI elements, {} scripts detected, {} textures embedded.",
-        package.objects.len(), package.gui.len(), package.script_names.len(), package.embedded_textures.len());
+    let package = build_package(&input, api_key.as_deref())?;
+    println!("Scene: {} objects, {} GUI elements, {} Luau scripts, {} textures embedded.",
+        package.objects.len(), package.gui.len(), package.scripts.len(), package.embedded_textures.len());
 
     let json = serde_json::to_vec(&package).map_err(|e| format!("Cannot serialize game package: {e}"))?;
     if json.len() > 1024 * 1024 * 1024 {
