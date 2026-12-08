@@ -1,82 +1,106 @@
 # RealEngine
 
-RealEngine — самостоятельный Rust/Bevy-проект с редактором, компилятором и отдельным игровым runtime. Он **не запускает Roblox Player** и не является совместимым клоном всех внутренних систем Roblox.
+RealEngine — самостоятельный 3D-редактор и runtime для Windows. Цель проекта — переносить часть содержимого Roblox place в собственную игру RealEngine и собирать её в отдельный `.exe`. Это не Roblox Player и не полная копия Roblox Engine.
 
-## RealEngine 0.6.0 — новый конвейер сборки
+## RealEngine 0.7.0
 
-Теперь репозиторий содержит три Windows-приложения:
+В репозитории есть три Windows-приложения:
 
 | Файл | Назначение |
 |---|---|
-| `RealEngine.exe` | Редактор сцены и Luau-песочница |
-| `realengine-compiler.exe` | Читает Roblox place/model, конвертирует поддерживаемые данные и упаковывает игру |
-| `realengine-runtime.exe` | Игровой runtime, который компилятор встраивает внутрь итогового EXE |
-| `BuildGame.bat` | Открывает диалоги выбора исходного файла и имени итоговой игры |
+| `RealEngine.exe` | Редактор сцены |
+| `realengine-compiler.exe` | Конвертация Roblox place/model в пакет игры |
+| `realengine-runtime.exe` | Игровой runtime, который компилятор встраивает в итоговый EXE |
+| `BuildGame.bat` + `BuildGame.ps1` | Мастер выбора исходного файла, ключа Roblox и выходного EXE |
 
-### Как получить Game.exe
+## Сборка отдельной игры Game.exe
 
 1. Открой GitHub → Actions → **Build RealEngine** → **Run workflow**.
 2. Скачай артефакт `RealEngine-windows-x64` и распакуй **все файлы в одну папку**.
 3. Запусти `BuildGame.bat`.
-4. Выбери файл `.rbxl`, `.rbxlx`, `.rbxm` или `.rbxmx`.
-5. Выбери путь, куда сохранить `Game.exe`.
-6. Дождись завершения компиляции. Если Roblox ограничит скачивание текстуры, компилятор покажет предупреждение и продолжит сборку с доступными ресурсами.
+4. Выбери Roblox place/model: `.rbxl`, `.rbxlx`, `.rbxm` или `.rbxmx`.
+5. Для загрузки текстур введи Roblox Open Cloud API key в скрытое поле. Ключ не записывается в проект и не встраивается в итоговый EXE.
+6. Выбери имя/путь итогового `Game.exe` и дождись завершения сборки.
 
-Можно запускать компилятор вручную:
+Можно использовать и бинарный `.rbxl` — конвертация в огромный XML-файл `.rbxlx` не требуется.
 
-```powershell
-.\\realengine-compiler.exe build "MyPlace.rbxlx" --runtime ".\\realengine-runtime.exe" --output ".\\Game.exe"
+### Ключ для текстур Roblox
+
+Roblox ограничил неавторизованное скачивание многих ассетов. Старые адреса Asset Delivery часто возвращают 401, а повторение запросов приводит к 429. Поэтому компилятор использует Open Cloud Asset Delivery API:
+
+`https://apis.roblox.com/asset-delivery-api/v1/assetId/{assetId}`
+
+Создай API key в [Roblox Creator Hub](https://create.roblox.com/dashboard/credentials), включи scope **legacy-asset:manage** и добавь доступ к тем ассетам, которые нужно скачать. Ключ вводится в PowerShell как скрытый ввод; он передаётся компилятору через временную переменную окружения и удаляется после сборки. Официальное описание endpoint и требований: [Roblox Assets API](https://create.roblox.com/docs/cloud/reference/features/assets) и [Assets usage guide](https://create.roblox.com/docs/cloud/guides/usage-assets).
+
+Компилятор скачивает ассеты по одному, уважает `Retry-After`, делает повторные попытки после HTTP 429 и прекращает пакет запросов при общей ошибке авторизации/лимита, чтобы не долбить Roblox десятками бесполезных запросов. Успешные изображения кэшируются в `%LOCALAPPDATA%\\RealEngine\\CompilerTextureCache` и встраиваются в `Game.exe`. Если API key пустой или не имеет доступа к ассету, игра всё равно собирается, но недоступная текстура не появится.
+
+## Что переносит компилятор сейчас
+
+### 3D-сцена и текстуры
+
+- Читает `.rbxl`, `.rbxlx`, `.rbxm`, `.rbxmx`.
+- Конвертирует обычные `Part` в блоки, сферы и цилиндры; переносит Position/CFrame, Size, Color, Transparency и Anchored.
+- Читает `SpawnLocation` и использует её как точку появления.
+- Переносит базовые `TextureID` / `SurfaceAppearance.ColorMap` и дочерние `Decal` / `Texture` с указанием стороны детали.
+- Загружает изображения с API key, кэширует их и встраивает в конечную игру.
+- Изображения GUI (`ImageLabel`, `ImageButton`) также входят в список ресурсов.
+
+**Ограничение геометрии:** `MeshPart`, `UnionOperation`, `WedgePart`, `CornerWedgePart`, `TrussPart`, `Seat` пока заменяются блоками-прокси. Поэтому их исходная форма и UV-развёртка не совпадут с Roblox, даже если исходная текстура успешно скачана. Точный перенос mesh-геометрии — отдельная задача.
+
+### GUI
+
+Компилятор больше не складывает все элементы интерфейса в одну панель. Он сохраняет и runtime отображает:
+
+- Иерархию `ScreenGui` и вложенных GuiObject.
+- `Position`, `Size` (UDim2), `AnchorPoint`.
+- `Visible`, `Enabled`, `DisplayOrder`, `ZIndex`.
+- Фон, прозрачность, рамку, текст, цвет текста, размер текста и базовое выравнивание.
+- Изображения ImageLabel/ImageButton, если ассет доступен для скачивания.
+- Нажатия TextButton/ImageButton и ввод в TextBox в базовом runtime UI.
+
+В собранной игре клавиша **F1** открывает настройки runtime: локальный ник игрока и дистанция камеры. Колесо мыши тоже меняет zoom, ПКМ + мышь вращает камеру.
+
+**Пока не воспроизводятся один-в-один:** UIListLayout/UIGridLayout, UIPadding, UICorner, UIStroke, UIGradient, UIScale, точные Roblox-шрифты и RichText, сложные ScreenGui safe-area правила, адаптивное поведение каждого UI класса, сложные анимации интерфейса и Roblox GUI-события. Поворот GUI и часть свойств также пока не переносятся. В таких случаях компилятор выводит предупреждения, а не утверждает, что интерфейс полностью совместим.
+
+### Luau
+
+Исходники `Script` и `LocalScript` включаются в пакет и запускаются Luau runtime (ModuleScript сохраняются, но автоматически не запускаются). Доступны базовые функции:
+
+```lua
+print("Game started")
+warn("Example warning")
+
+-- Create a simple part in the compiled game:
+spawn_part("BridgeBlock", 0, 5, 10)
+
+-- Same helper is available through workspace:
+workspace.spawn_part("Platform", 4, 2, 0)
 ```
 
-Итоговый `Game.exe` — это копия RealEngine Runtime с встроенным пакетом игры. Отдельная папка с данными рядом с игрой не нужна.
+Это настоящий Luau runtime, но пока не полный Roblox API. `game:GetService`, `Players`, `RunService`, `RemoteEvent`, `DataStore`, `TweenService`, `Instance.new`, Roblox-сетевая репликация и все игровые классы/события ещё не эмулируются. Скрипты, которые используют эти API, нужно адаптировать. Ошибки исполнения показываются в **F1 → Luau output**.
 
-## Что поддерживает первый компилятор
+### Управление Game.exe
 
-- Читает Roblox XML и binary форматы: `.rbxl`, `.rbxlx`, `.rbxm`, `.rbxmx`.
-- Конвертирует обычные `Part` в блоки, сферы и цилиндры, а также переносит Position/CFrame, Size, Color и Anchored.
-- Распознаёт SpawnLocation и использует её как точку появления игрока.
-- Переносит базовые `TextLabel`, `TextButton`, `TextBox`, `Frame` в простой экранный интерфейс.
-- Скачивает публичные изображения по asset ID через Asset Delivery v2, последовательно, с паузами и повтором после HTTP 429; успешно загруженные файлы кэшируются в `%LOCALAPPDATA%\\RealEngine\\CompilerTextureCache` и встраиваются в EXE.
-- Запускает сцену в самостоятельном окне с WASD, бегом на Shift и прыжком на Space.
-- Повторно использует одинаковые меши и материалы, чтобы не создавать новый меш для каждой одинаковой детали.
+- WASD — движение.
+- Shift — бег.
+- Space — прыжок.
+- ПКМ + мышь — поворот камеры.
+- Колесо мыши — zoom.
+- F1 — настройки, ник игрока, zoom и Luau output.
 
-## Честные ограничения текущего компилятора
-
-Это **первый рабочий фундамент**, а не полноценная замена Roblox Studio/Roblox Engine. Сборка EXE сама по себе не означает полную совместимость исходной игры.
-
-- `MeshPart`, `UnionOperation`, `WedgePart`, `CornerWedgePart`, `TrussPart`, `Seat` пока превращаются в блоки-прокси; оригинальная mesh-геометрия и точная UV-развёртка не переносятся.
-- В GUI пока используется простой вертикальный экранный overlay. Точное позиционирование UDim2, вложенная иерархия, шрифты, изображения и сложные состояния GUI ещё не реализованы.
-- Roblox `Script`, `LocalScript`, `ModuleScript` обнаруживаются и перечисляются в предупреждениях, но **не исполняются**. Roblox API вроде `game`, `workspace`, Services, RemoteEvents, DataStore и сетевой replication пока отсутствуют.
-- Физика пока ограничена простым управлением персонажем и полом; нет полноценного Roblox collision solver, constraints, joints, vehicle physics и сетевой игры.
-- Terrain, части эффектов, аудио, частицы, постобработка и анимационные контроллеры пока не переносятся.
-- Приватные, удалённые или недоступные ассеты могут вернуть 401/403/429. В таком случае компилятор сообщает о пропущенной текстуре и продолжает сборку; она не появится в EXE.
-- Переносит поддерживаемые данные и создаёт игру для **собственного RealEngine runtime**. Это не компиляция Roblox bytecode и не упаковка оригинального Roblox Player.
-
-Компилятор пишет предупреждения в консоль, чтобы не скрывать несовместимые объекты и неподдержанные возможности.
+Встроенный персонаж — базовый R6-прототип. Roblox Avatar 3D Preview в редакторе и сетевой импорт персонажа в уже собранной игре пока не являются одной и той же функцией.
 
 ## Редактор RealEngine Studio
 
-Редактор сохраняет/открывает `.realproj`, позволяет создавать блоки, сферы, цилиндры и простой Player-риг, выбирать объекты в viewport, редактировать Transform/цвет/Anchored и работать с Luau-песочницей. Он остаётся отдельной программой от нового конвейера `Game.exe`.
-
-### Режим Play и Roblox-аватар в редакторе
-
-В редакторе можно указать Roblox username и Open Cloud API key для запроса 3D-превью аватара. Для него нужен ключ с разрешением Thumbnails → Read. Этот режим предназначен для предпросмотра в редакторе; он не является механизмом компиляции игрового мира.
+Редактор сохраняет/открывает `.realproj`, позволяет создавать блоки, сферы, цилиндры и простой Player-риг, выбирать объекты в viewport, редактировать Transform/цвет/Anchored и работать с Luau-песочницей. Это отдельная программа от собранной игры.
 
 ## Плагин Roblox Studio
 
 Исходник локального плагина: `studio-plugin/RealEngineExporter.lua`.
 
-Плагин добавляет кнопку RealEngine и сохраняет выбранные корневые объекты основных сервисов Roblox в `RealEngine_Export.rbxm`. Этот файл можно передать компилятору или импортировать в редактор.
+Плагин добавляет кнопку RealEngine и сохраняет выбранные корневые объекты основных сервисов Roblox в `RealEngine_Export.rbxm`. Этот файл можно выбрать в `BuildGame.bat` или открыть в редакторе. Для полного места предпочтительно сохранить целый place из Studio в `.rbxl`.
 
-### Установка
-
-1. В Roblox Studio создай временный Script в ServerStorage.
-2. Скопируй в него код из `studio-plugin/RealEngineExporter.lua`.
-3. Выдели Script и выбери **Plugins → Save as Local Plugin**.
-4. Удали временный Script из ServerStorage.
-5. Нажми кнопку RealEngine на панели Plugins и сохрани `.rbxm`.
-
-Плагин **не собирает EXE самостоятельно**: плагины Studio не запускают локальные Windows-компиляторы. Для сборки EXE используй `BuildGame.bat` из артефакта Actions. Для более полного экспорта предпочтительнее сохранить весь place через **File → Save to File** в формате `.rbxlx` или `.rbxl`.
+Установка: создай временный Script в ServerStorage, вставь код плагина, выбери **Plugins → Save as Local Plugin**, затем удали временный Script. Плагин сам не собирает EXE — сборку выполняет `realengine-compiler.exe`.
 
 ## Сборка из исходников
 
@@ -90,13 +114,21 @@ cargo build --release --bins
 
 Workflow запускается **только вручную**. Push в `main` не запускает сборку.
 
-Успешная Windows x64 сборка публикует артефакт `RealEngine-windows-x64`, содержащий редактор, компилятор, runtime и `BuildGame.bat`.
+Успешная Windows x64 сборка публикует артефакт `RealEngine-windows-x64` со следующими файлами:
+
+- `RealEngine.exe`
+- `realengine-compiler.exe`
+- `realengine-runtime.exe`
+- `BuildGame.bat`
+- `BuildGame.ps1`
 
 ## Технологии
 
 - Rust, Bevy 0.15, bevy_egui
-- Luau via mlua (редакторская песочница)
+- Luau via mlua
 - rbx-dom: `rbx_binary`, `rbx_xml`
-- reqwest + image для загрузки/декодирования текстур
+- Roblox Open Cloud Asset Delivery API
+- reqwest + image для скачивания и декодирования текстур
 - Serde / JSON и base64 для встроенного пакета игры
 
+RealEngine переносит поддерживаемые данные в собственный runtime; он не запускает Roblox Player и пока не реализует полный Roblox Engine/API.
