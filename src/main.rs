@@ -378,7 +378,7 @@ fn import_roblox_place(path: &Path) -> Result<ImportedPlace, String> {
                 ObjectKind::Block
             };
 
-            if matches!(class, "MeshPart" | "UnionOperation") {
+            if class != "Part" {
                 imported.mesh_proxies += 1;
             }
 
@@ -1513,7 +1513,7 @@ fn editor_ui(
                 scripts.documents = imported.scripts;
                 scripts.selected = if scripts.documents.is_empty() { None } else { Some(0) };
                 scripts.output.push(format!(
-                    "Импорт Roblox: {} деталей, {} скриптов, {} MeshPart/Union заменены блоками, {} прочих объектов пропущено.",
+                    "Импорт Roblox: {} деталей, {} скриптов, {} специализированных BasePart заменены блоками, {} прочих объектов пропущено.",
                     imported_count,
                     script_count,
                     imported.mesh_proxies,
