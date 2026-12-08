@@ -546,21 +546,17 @@ fn setup_game(
             if roughness_key.is_some() || metalness_key.is_some() {
                 let map_key = (roughness_key.clone(), metalness_key.clone());
                 let packed = if let Some(existing) = metallic_roughness_cache.get(&map_key) {
-                    existing.clone()
+                    Some(existing.clone())
                 } else {
                     let roughness = roughness_key.as_ref().and_then(|id| decoded_images.get(id));
                     let metalness = metalness_key.as_ref().and_then(|id| decoded_images.get(id));
-                    if let Some(packed_image) = make_metallic_roughness_image(roughness, metalness) {
+                    make_metallic_roughness_image(roughness, metalness).map(|packed_image| {
                         let handle = images.add(packed_image);
                         metallic_roughness_cache.insert(map_key, handle.clone());
                         handle
-                    } else {
-                        Handle::default()
-                    }
+                    })
                 };
-                if packed != Handle::default() {
-                    material.metallic_roughness_texture = Some(packed);
-                }
+                material.metallic_roughness_texture = packed;
             }
             // Normal maps are downloaded and embedded, but the current primitive
             // and proxy meshes do not yet carry generated tangent vectors.
