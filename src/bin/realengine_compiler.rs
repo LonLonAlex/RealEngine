@@ -346,9 +346,8 @@ fn build_package(path: &Path, api_key: Option<&str>) -> Result<GamePackage, Stri
 
         if matches!(
             class,
-            "UIListLayout" | "UIGridLayout" | "UIPadding" | "UICorner" | "UIStroke"
-                | "UIGradient" | "UIScale" | "UIAspectRatioConstraint" | "UISizeConstraint"
-                | "UITextSizeConstraint"
+            "UIGridLayout" | "UIGradient" | "UIScale" | "UIAspectRatioConstraint"
+                | "UISizeConstraint" | "UITextSizeConstraint"
         ) {
             unsupported_gui_count += 1;
         }
