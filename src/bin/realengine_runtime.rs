@@ -46,10 +46,11 @@ struct RuntimeCameraState {
     yaw: f32,
     pitch: f32,
     distance: f32,
+    target_height: f32,
 }
 impl Default for RuntimeCameraState {
     fn default() -> Self {
-        Self { yaw: 0.0, pitch: 0.28, distance: 18.0 }
+        Self { yaw: 0.0, pitch: 0.28, distance: 18.0, target_height: 1.45 }
     }
 }
 
@@ -520,33 +521,67 @@ fn setup_game(
         Name::new("Player"),
     )).id();
 
-    let limb_specs = [
-        (0u8, Vec3::new(0.0, 1.55, 0.0), Vec3::new(0.72, 0.88, 0.40), [0.16, 0.42, 0.82, 1.0], false),
-        (1u8, Vec3::new(0.0, 2.48, 0.0), Vec3::splat(0.38), [0.88, 0.68, 0.52, 1.0], true),
-        (2u8, Vec3::new(-0.55, 1.55, 0.0), Vec3::new(0.25, 0.82, 0.25), [0.88, 0.68, 0.52, 1.0], false),
-        (3u8, Vec3::new(0.55, 1.55, 0.0), Vec3::new(0.25, 0.82, 0.25), [0.88, 0.68, 0.52, 1.0], false),
-        (4u8, Vec3::new(-0.22, 0.55, 0.0), Vec3::new(0.29, 0.70, 0.29), [0.12, 0.18, 0.30, 1.0], false),
-        (5u8, Vec3::new(0.22, 0.55, 0.0), Vec3::new(0.29, 0.70, 0.29), [0.12, 0.18, 0.30, 1.0], false),
-    ];
-
-    for (role, position, size, color, is_head) in limb_specs {
-        let mesh = if is_head {
-            meshes.add(Sphere::new(1.0).mesh().uv(24, 16))
-        } else {
-            meshes.add(Cuboid::new(2.0, 2.0, 2.0))
-        };
-        let material = materials.add(StandardMaterial { base_color: Color::srgb(color[0], color[1], color[2]), ..default() });
-        let limb = commands.spawn((
-            Mesh3d(mesh),
-            MeshMaterial3d(material),
-            Transform { translation: position, rotation: Quat::IDENTITY, scale: if is_head { size } else { size * 0.5 } },
-            RuntimeLimb { role, base_rotation: Quat::IDENTITY },
-            Name::new(format!("Player limb {role}")),
+    let mut avatar_loaded = false;
+    if let Some(avatar) = package.avatar.as_ref() {
+        let visual = commands.spawn((
+            RuntimeAvatarVisual,
+            Transform::IDENTITY,
+            Name::new("Roblox Avatar Visual"),
         )).id();
-        commands.entity(limb).set_parent(player);
+        commands.entity(visual).set_parent(player);
+        match spawn_runtime_avatar(
+            &mut commands,
+            visual,
+            avatar,
+            &mut meshes,
+            &mut materials,
+            &texture_handles.0,
+        ) {
+            Ok(groups) => {
+                avatar_loaded = true;
+                println!("Loaded Roblox avatar @{}: {} mesh groups.", avatar.username, groups);
+                camera_state_for_setup_placeholder();
+            }
+            Err(error) => {
+                eprintln!("Could not render Roblox avatar @{}: {error}. Using fallback R6.", avatar.username);
+                commands.entity(visual).despawn_recursive();
+            }
+        }
     }
 
-    let camera_target = spawn + Vec3::Y * 1.35;
+    if avatar_loaded {
+        // Avatar 3D is a static OBJ mesh with accessories; the runtime adds a small
+        // procedural body bob, but Roblox's original skeleton animations are not included.
+    } else {
+        let limb_specs = [
+            (0u8, Vec3::new(0.0, 1.55, 0.0), Vec3::new(0.72, 0.88, 0.40), [0.16, 0.42, 0.82, 1.0], false),
+            (1u8, Vec3::new(0.0, 2.48, 0.0), Vec3::splat(0.38), [0.88, 0.68, 0.52, 1.0], true),
+            (2u8, Vec3::new(-0.55, 1.55, 0.0), Vec3::new(0.25, 0.82, 0.25), [0.88, 0.68, 0.52, 1.0], false),
+            (3u8, Vec3::new(0.55, 1.55, 0.0), Vec3::new(0.25, 0.82, 0.25), [0.88, 0.68, 0.52, 1.0], false),
+            (4u8, Vec3::new(-0.22, 0.55, 0.0), Vec3::new(0.29, 0.70, 0.29), [0.12, 0.18, 0.30, 1.0], false),
+            (5u8, Vec3::new(0.22, 0.55, 0.0), Vec3::new(0.29, 0.70, 0.29), [0.12, 0.18, 0.30, 1.0], false),
+        ];
+
+        for (role, position, size, color, is_head) in limb_specs {
+            let mesh = if is_head {
+                meshes.add(Sphere::new(1.0).mesh().uv(24, 16))
+            } else {
+                meshes.add(Cuboid::new(2.0, 2.0, 2.0))
+            };
+            let material = materials.add(StandardMaterial { base_color: Color::srgb(color[0], color[1], color[2]), ..default() });
+            let limb = commands.spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d(material),
+                Transform { translation: position, rotation: Quat::IDENTITY, scale: if is_head { size } else { size * 0.5 } },
+                RuntimeLimb { role, base_rotation: Quat::IDENTITY },
+                Name::new(format!("Player limb {role}")),
+            )).id();
+            commands.entity(limb).set_parent(player);
+        }
+    }
+
+    let camera_height = if avatar_loaded { 2.7 } else { 1.45 };
+    let camera_target = spawn + Vec3::Y * camera_height;
     commands.spawn((
         Camera3d::default(),
         Transform::from_translation(camera_target + Vec3::new(0.0, 7.0, 18.0))
@@ -734,7 +769,7 @@ fn player_input(
         player_state.grounded = true;
     }
 
-    let target = player.translation + Vec3::Y * 1.45;
+    let target = player.translation + Vec3::Y * camera_state.target_height;
     let cos_pitch = camera_state.pitch.cos();
     let camera_offset = Vec3::new(
         camera_state.yaw.sin() * cos_pitch,
