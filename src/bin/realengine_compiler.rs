@@ -711,6 +711,42 @@ fn roblox_cdn_url(hash: &str) -> String {
     format!("https://t{}.rbxcdn.com/{}", server % 8, hash)
 }
 
+fn roblox_cdn_hash_bytes(
+    client: &reqwest::blocking::Client,
+    hash: &str,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let preferred = roblox_cdn_url(hash);
+    let preferred_server = preferred
+        .strip_prefix("https://t")
+        .and_then(|value| value.split('.').next())
+        .and_then(|value| value.parse::<u8>().ok())
+        .unwrap_or(0) % 8;
+    let mut errors = Vec::new();
+
+    // Avatar metadata occasionally points at a CDN shard that is not serving
+    // this cached hash. Try the suggested shard first, then the remaining 7.
+    for offset in 0..8u8 {
+        let server = (preferred_server + offset) % 8;
+        let url = format!("https://t{server}.rbxcdn.com/{hash}");
+        match request_with_rate_limit(client, &url, None) {
+            Ok(response) => match read_limited_content(response, max_bytes, label) {
+                Ok(bytes) => return Ok(bytes),
+                Err(error) => errors.push(error),
+            },
+            Err(error) => {
+                if error.contains("HTTP 429") {
+                    return Err(error);
+                }
+                errors.push(error);
+            }
+        }
+    }
+
+    Err(errors.into_iter().take(3).collect::<Vec<_>>().join(" | "))
+}
+
 fn read_limited_content(
     response: reqwest::blocking::Response,
     max_bytes: usize,
@@ -791,13 +827,11 @@ fn download_roblox_avatar(
     let mtl_hash = metadata.get("mtl").and_then(serde_json::Value::as_str)
         .ok_or_else(|| "Roblox did not return an MTL material hash".to_string())?;
 
-    let obj_response = request_with_rate_limit(client, &roblox_cdn_url(obj_hash), None)?;
-    let obj_bytes = read_limited_content(obj_response, 48 * 1024 * 1024, "avatar OBJ")?;
+    let obj_bytes = roblox_cdn_hash_bytes(client, obj_hash, 48 * 1024 * 1024, "avatar OBJ")?;
     let obj = String::from_utf8(obj_bytes)
         .map_err(|e| format!("avatar OBJ is not UTF-8: {e}"))?;
 
-    let mtl_response = request_with_rate_limit(client, &roblox_cdn_url(mtl_hash), None)?;
-    let mtl_bytes = read_limited_content(mtl_response, 4 * 1024 * 1024, "avatar MTL")?;
+    let mtl_bytes = roblox_cdn_hash_bytes(client, mtl_hash, 4 * 1024 * 1024, "avatar MTL")?;
     let mtl = String::from_utf8_lossy(&mtl_bytes).to_string();
 
     let texture_hashes: Vec<String> = metadata.get("textures")
@@ -808,28 +842,32 @@ fn download_roblox_avatar(
     let mut textures = HashMap::new();
     for hash in texture_hashes.into_iter().take(32) {
         let cached = texture_cache.join(format!("avatar_{hash}.image"));
-        let bytes = if let Ok(bytes) = fs::read(&cached) {
-            if image::load_from_memory(&bytes).is_ok() {
-                bytes
-            } else {
-                let response = request_with_rate_limit(client, &roblox_cdn_url(&hash), None)?;
-                let bytes = read_limited_content(response, MAX_TEXTURE_BYTES, "avatar texture")?;
-                if image::load_from_memory(&bytes).is_err() {
-                    continue;
-                }
-                let _ = fs::write(&cached, &bytes);
-                bytes
-            }
+        let cached_bytes = fs::read(&cached)
+            .ok()
+            .filter(|bytes| image::load_from_memory(bytes).is_ok());
+
+        let bytes = if let Some(bytes) = cached_bytes {
+            Some(bytes)
         } else {
-            let response = request_with_rate_limit(client, &roblox_cdn_url(&hash), None)?;
-            let bytes = read_limited_content(response, MAX_TEXTURE_BYTES, "avatar texture")?;
-            if image::load_from_memory(&bytes).is_err() {
-                continue;
+            match roblox_cdn_hash_bytes(client, &hash, MAX_TEXTURE_BYTES, "avatar texture") {
+                Ok(bytes) if image::load_from_memory(&bytes).is_ok() => {
+                    let _ = fs::write(&cached, &bytes);
+                    Some(bytes)
+                }
+                Ok(_) => {
+                    eprintln!("Avatar texture {hash} is not a supported image; continuing without this texture.");
+                    None
+                }
+                Err(error) => {
+                    eprintln!("Avatar texture {hash} could not be downloaded: {error}; continuing with the remaining avatar parts.");
+                    None
+                }
             }
-            let _ = fs::write(&cached, &bytes);
-            bytes
         };
-        textures.insert(hash, bytes);
+
+        if let Some(bytes) = bytes {
+            textures.insert(hash, bytes);
+        }
     }
 
     let read_aabb = |axis: &str, fallback: f32, side: &str| {
