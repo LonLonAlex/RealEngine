@@ -3,12 +3,13 @@ mod game_format;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use bevy::{
+    image::ImageAddressMode,
     math::Affine2,
     input::mouse::{MouseMotion, MouseWheel},
     prelude::*,
     render::mesh::Indices,
     render::render_asset::RenderAssetUsages,
-    render::render_resource::{AddressMode, Extent3d, PrimitiveTopology, TextureDimension, TextureFormat},
+    render::render_resource::{Extent3d, PrimitiveTopology, TextureDimension, TextureFormat},
     render::texture::{ImagePlugin, ImageSamplerDescriptor},
 };
 use bevy_egui::{egui, EguiContexts, EguiPlugin};
@@ -1421,8 +1422,8 @@ fn main() {
                 })
                 .set(ImagePlugin {
                     default_sampler: ImageSamplerDescriptor {
-                        address_mode_u: AddressMode::Repeat,
-                        address_mode_v: AddressMode::Repeat,
+                        address_mode_u: ImageAddressMode::Repeat,
+                        address_mode_v: ImageAddressMode::Repeat,
                         ..ImageSamplerDescriptor::linear()
                     },
                 }),
