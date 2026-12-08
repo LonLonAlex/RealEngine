@@ -13,9 +13,12 @@ pub enum GeometryKind {
 pub struct GameTexture {
     pub asset_id: String,
     // Roblox NormalId: Right=0, Top=1, Back=2, Left=3, Front=4, Bottom=5.
-    // -1 means this is the part's UV texture rather than a face decal.
     pub face: i32,
     pub tiled: bool,
+    pub studs_per_tile_u: f32,
+    pub studs_per_tile_v: f32,
+    pub color: [f32; 4],
+    pub transparency: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
