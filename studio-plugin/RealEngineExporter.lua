@@ -23,7 +23,7 @@ local toolbar = plugin:CreateToolbar("RealEngine")
 local exportButton = toolbar:CreateButton(
     "ExportForRealEngine",
     "Export editable place content as an .rbxm model for RealEngine",
-    ""
+    "rbxassetid://14978048121"
 )
 exportButton.ClickableWhenViewportHidden = true
 
