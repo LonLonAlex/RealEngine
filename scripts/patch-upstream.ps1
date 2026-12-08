@@ -49,9 +49,9 @@ $newFilter = @'
 Replace-Once $editorPath $oldFilter $newFilter "RBXL file dialog filter"
 
 $helper = @'
-static bool ConvertBinaryRobloxPlace(const std::string& sourcePath,
-                                     std::string& convertedPath,
-                                     std::string* err) {
+static bool ConvertRobloxPlace(const std::string& sourcePath,
+                              std::string& convertedPath,
+                              std::string* err) {
     char self[MAX_PATH] = {};
     DWORD selfLength = GetModuleFileNameA(nullptr, self, MAX_PATH);
     if (selfLength == 0 || selfLength >= MAX_PATH) {
@@ -71,20 +71,28 @@ static bool ConvertBinaryRobloxPlace(const std::string& sourcePath,
     char tempDir[MAX_PATH] = {};
     DWORD tempLength = GetTempPathA(MAX_PATH, tempDir);
     if (tempLength == 0 || tempLength >= MAX_PATH) {
-        if (err) *err = "cannot create a temporary path for RBXL conversion";
+        if (err) *err = "cannot create a temporary import folder";
         return false;
     }
 
     char tempName[MAX_PATH] = {};
     if (GetTempFileNameA(tempDir, "rbx", 0, tempName) == 0) {
-        if (err) *err = "cannot create a temporary file for RBXL conversion";
+        if (err) *err = "cannot reserve a temporary import folder";
         return false;
     }
     DeleteFileA(tempName);
-    convertedPath = std::string(tempName) + ".rbxlx";
+    if (!CreateDirectoryA(tempName, nullptr)) {
+        if (err) *err = "cannot create temporary import folder (Windows error " +
+                        std::to_string(GetLastError()) + ")";
+        return false;
+    }
+
+    std::string importRoot(tempName);
+    convertedPath = importRoot + "\\place.rbxlx";
+    std::string assetsDir = importRoot + "\\Assets";
 
     std::string command = "\"" + converterPath + "\" \"" + sourcePath +
-                          "\" \"" + convertedPath + "\"";
+                          "\" \"" + convertedPath + "\" \"" + assetsDir + "\"";
     std::vector<char> commandLine(command.begin(), command.end());
     commandLine.push_back('\0');
 
@@ -97,7 +105,6 @@ static bool ConvertBinaryRobloxPlace(const std::string& sourcePath,
     if (!started) {
         if (err) *err = "cannot start RBX2RBXLX.exe (Windows error " +
                         std::to_string(GetLastError()) + ")";
-        DeleteFileA(convertedPath.c_str());
         return false;
     }
 
@@ -109,8 +116,7 @@ static bool ConvertBinaryRobloxPlace(const std::string& sourcePath,
 
     if (exitCode != 0 ||
         !std::ifstream(convertedPath, std::ios::binary).good()) {
-        if (err) *err = "RBX2RBXLX could not decode this binary place file";
-        DeleteFileA(convertedPath.c_str());
+        if (err) *err = "Roblox place conversion failed; see converter output";
         return false;
     }
     return true;
@@ -163,7 +169,7 @@ $newImportBlock = @'
     bool isRbxlx = path.size() > 6 &&
                    _stricmp(path.c_str() + path.size() - 6, ".rbxlx") == 0;
     std::string importPath = path;
-    if (isRbxl && !ConvertBinaryRobloxPlace(path, importPath, &err)) {
+    if ((isRbxl || isRbxlx) && !ConvertRobloxPlace(path, importPath, &err)) {
         outputLog_.push_back({LuauHost::OutputEntry::Error, err});
         AddToast("RBXL conversion failed — see Output", 2);
         return;
@@ -172,8 +178,6 @@ $newImportBlock = @'
     if (isRbxlx || isRbxl) {
         RbxlxReport report;
         auto imported = ImportRbxlxFile(importPath, report, &err);
-        if (isRbxl)
-            DeleteFileA(importPath.c_str());
         if (imported) {
             ClearSelection();
             undo_.Clear();
@@ -182,7 +186,7 @@ $newImportBlock = @'
             debugPhysicsBinding_.Clear();
             game_ = imported;
             placePath_.clear(); // force Save As to the native format
-            DetectProject(path);
+            DetectProject(importPath);
             outputLog_.push_back(
                 {LuauHost::OutputEntry::Print,
                  "Imported " + path + " (" +
