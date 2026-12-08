@@ -1,6 +1,6 @@
 [package]
 name = "realengine"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "RealEngine Studio - a Rust 3D editor and game engine"
 license = "MIT"
