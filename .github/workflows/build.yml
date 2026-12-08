@@ -23,15 +23,20 @@ jobs:
       - name: Build RealEngine
         run: cargo build --release --bins
 
-      - name: Upload executable
+      - name: Stage Windows distribution
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/RealEngine.exe dist/
+          Copy-Item target/release/realengine-compiler.exe dist/
+          Copy-Item target/release/realengine-runtime.exe dist/
+          Copy-Item BuildGame.bat dist/
+          Copy-Item BuildGame.ps1 dist/
+
+      - name: Upload Windows distribution
         uses: actions/upload-artifact@v4
         with:
           name: RealEngine-windows-x64
-          path: |
-            target/release/RealEngine.exe
-            target/release/realengine-compiler.exe
-            target/release/realengine-runtime.exe
-            BuildGame.bat
-            BuildGame.ps1
+          path: dist/
           if-no-files-found: error
           retention-days: 30
