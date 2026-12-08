@@ -1,24 +1,29 @@
 use bevy::{
-    math::EulerRot,
     input::mouse::{MouseMotion, MouseWheel},
+    math::EulerRot,
     prelude::*,
+    window::PrimaryWindow,
 };
 use bevy_egui::{egui, EguiContexts, EguiPlugin};
+use rhai::Engine;
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
 
 fn main() {
     App::new()
         .insert_resource(ClearColor(Color::srgb(0.075, 0.09, 0.12)))
         .insert_resource(AmbientLight {
             color: Color::WHITE,
-            brightness: 180.0,
+            brightness: 230.0,
         })
         .init_resource::<EditorState>()
         .init_resource::<OrbitCamera>()
+        .init_resource::<DragState>()
+        .init_resource::<ScriptWorkspace>()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
-                title: "RealEngine".to_string(),
-                resolution: (1440.0_f32, 900.0_f32).into(),
+                title: "RealEngine Studio".to_string(),
+                resolution: (1600.0_f32, 960.0_f32).into(),
                 resizable: true,
                 ..default()
             }),
@@ -26,7 +31,17 @@ fn main() {
         }))
         .add_plugins(EguiPlugin)
         .add_systems(Startup, setup_scene)
-        .add_systems(Update, (camera_controls, editor_ui, simulate_scene))
+        .add_systems(
+            Update,
+            (
+                camera_controls,
+                viewport_interaction,
+                editor_ui,
+                simulate_scene,
+                draw_selection,
+            )
+                .chain(),
+        )
         .run();
 }
 
@@ -53,6 +68,12 @@ impl ObjectKind {
             Self::Cylinder => [0.92, 0.57, 0.25, 1.0],
         }
     }
+
+    fn half_extents(self) -> Vec3 {
+        match self {
+            Self::Block | Self::Sphere | Self::Cylinder => Vec3::ONE,
+        }
+    }
 }
 
 #[derive(Component, Clone)]
@@ -64,8 +85,43 @@ struct EditorObject {
     velocity: Vec3,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+enum LimbRole {
+    Torso,
+    Head,
+    LeftArm,
+    RightArm,
+    LeftLeg,
+    RightLeg,
+}
+
+#[derive(Component, Clone, Copy)]
+struct CharacterLimb {
+    role: LimbRole,
+    base_rotation: Quat,
+}
+
 #[derive(Component)]
 struct EditorCamera;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransformTool {
+    Select,
+    Move,
+    Rotate,
+    Scale,
+}
+
+impl TransformTool {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Select => "Выбор",
+            Self::Move => "Перемещение",
+            Self::Rotate => "Вращение",
+            Self::Scale => "Масштаб",
+        }
+    }
+}
 
 #[derive(Resource)]
 struct EditorState {
@@ -75,6 +131,9 @@ struct EditorState {
     project_name: String,
     project_path: String,
     status: String,
+    tool: TransformTool,
+    snap_enabled: bool,
+    script_panel_open: bool,
 }
 
 impl Default for EditorState {
@@ -85,7 +144,10 @@ impl Default for EditorState {
             playing: false,
             project_name: "Мой первый проект".to_string(),
             project_path: "MyFirstProject.realproj".to_string(),
-            status: "Готово. Создай объект или выбери его в обозревателе.".to_string(),
+            status: "Готово".to_string(),
+            tool: TransformTool::Select,
+            snap_enabled: true,
+            script_panel_open: false,
         }
     }
 }
@@ -101,12 +163,42 @@ struct OrbitCamera {
 impl Default for OrbitCamera {
     fn default() -> Self {
         Self {
-            focus: Vec3::ZERO,
-            yaw: 0.78,
-            pitch: 0.48,
-            distance: 18.0,
+            focus: Vec3::new(0.0, 1.0, 0.0),
+            yaw: 0.72,
+            pitch: 0.38,
+            distance: 23.0,
         }
     }
+}
+
+#[derive(Resource, Default)]
+struct DragState {
+    active: bool,
+    entity: Option<Entity>,
+    start_cursor: Vec2,
+    start_transform: Transform,
+    grab_offset: Vec3,
+    plane_y: f32,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ScriptDocument {
+    name: String,
+    source: String,
+}
+
+#[derive(Resource, Default)]
+struct ScriptWorkspace {
+    documents: Vec<ScriptDocument>,
+    selected: Option<usize>,
+    output: Vec<String>,
+}
+
+enum ScriptCommand {
+    SpawnBlock(Vec3),
+    SetPosition(u32, Vec3),
+    SetColor(u32, [f32; 4]),
+    SetAnchored(u32, bool),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -114,6 +206,8 @@ struct ProjectFile {
     format_version: u32,
     name: String,
     objects: Vec<SavedObject>,
+    #[serde(default)]
+    scripts: Vec<ScriptDocument>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -126,6 +220,8 @@ struct SavedObject {
     scale: [f32; 3],
     color: [f32; 4],
     anchored: bool,
+    #[serde(default)]
+    character_role: Option<LimbRole>,
 }
 
 fn setup_scene(
@@ -136,56 +232,64 @@ fn setup_scene(
 ) {
     commands.spawn((
         Camera3d::default(),
-        Transform::from_xyz(14.0, 12.0, 14.0).looking_at(Vec3::ZERO, Vec3::Y),
+        Transform::from_xyz(14.0, 12.0, 16.0).looking_at(Vec3::ZERO, Vec3::Y),
         EditorCamera,
     ));
 
     commands.spawn((
         DirectionalLight {
-            illuminance: 12_000.0,
+            illuminance: 15_000.0,
             shadows_enabled: true,
             ..default()
         },
-        Transform::from_xyz(8.0, 16.0, 8.0).looking_at(Vec3::ZERO, Vec3::Y),
+        Transform::from_xyz(8.0, 18.0, 9.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
     let floor_material = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.105, 0.125, 0.155),
+        base_color: Color::srgb(0.12, 0.14, 0.17),
         perceptual_roughness: 1.0,
         ..default()
     });
     commands.spawn((
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(100.0, 100.0))),
+        Mesh3d(meshes.add(Plane3d::default().mesh().size(160.0, 160.0))),
         MeshMaterial3d(floor_material),
         Transform::from_xyz(0.0, -0.035, 0.0),
     ));
 
     let grid_material = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.19, 0.22, 0.27),
+        base_color: Color::srgb(0.21, 0.24, 0.29),
         unlit: true,
         ..default()
     });
-    let axis_material = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.33, 0.42, 0.52),
+    let axis_x_material = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.55, 0.20, 0.20),
         unlit: true,
-        ..default()
+    });
+    let axis_z_material = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.18, 0.30, 0.58),
+        unlit: true,
     });
 
-    for n in -40..=40 {
+    for n in -60..=60 {
         let n = n as f32;
-        let material = if n == 0.0 {
-            axis_material.clone()
+        let x_material = if n == 0.0 {
+            axis_x_material.clone()
+        } else {
+            grid_material.clone()
+        };
+        let z_material = if n == 0.0 {
+            axis_z_material.clone()
         } else {
             grid_material.clone()
         };
         commands.spawn((
-            Mesh3d(meshes.add(Cuboid::new(0.018, 0.008, 80.0))),
-            MeshMaterial3d(material.clone()),
+            Mesh3d(meshes.add(Cuboid::new(0.018, 0.008, 120.0))),
+            MeshMaterial3d(x_material),
             Transform::from_xyz(n, 0.008, 0.0),
         ));
         commands.spawn((
-            Mesh3d(meshes.add(Cuboid::new(80.0, 0.008, 0.018))),
-            MeshMaterial3d(material),
+            Mesh3d(meshes.add(Cuboid::new(120.0, 0.008, 0.018))),
+            MeshMaterial3d(z_material),
             Transform::from_xyz(0.0, 0.009, n),
         ));
     }
@@ -211,8 +315,8 @@ fn mesh_for_kind(kind: ObjectKind, meshes: &mut Assets<Mesh>) -> Handle<Mesh> {
 fn material_for_color(color: [f32; 4]) -> StandardMaterial {
     StandardMaterial {
         base_color: Color::srgba(color[0], color[1], color[2], color[3]),
-        metallic: 0.05,
-        perceptual_roughness: 0.72,
+        metallic: 0.04,
+        perceptual_roughness: 0.68,
         ..default()
     }
 }
@@ -248,56 +352,163 @@ fn spawn_new_object(
     entity
 }
 
+fn spawn_character_part(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    state: &mut EditorState,
+    name: &str,
+    kind: ObjectKind,
+    position: Vec3,
+    scale: Vec3,
+    color: [f32; 4],
+    role: LimbRole,
+    rotation: Quat,
+) -> Entity {
+    let id = state.next_id;
+    state.next_id += 1;
+    commands
+        .spawn((
+            Mesh3d(mesh_for_kind(kind, meshes)),
+            MeshMaterial3d(materials.add(material_for_color(color))),
+            Transform {
+                translation: position,
+                rotation,
+                scale,
+            },
+            Name::new(name.to_string()),
+            EditorObject {
+                id,
+                kind,
+                color,
+                anchored: true,
+                velocity: Vec3::ZERO,
+            },
+            CharacterLimb {
+                role,
+                base_rotation: rotation,
+            },
+        ))
+        .id()
+}
+
+fn spawn_player(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    state: &mut EditorState,
+) {
+    let shirt = [0.18, 0.43, 0.82, 1.0];
+    let pants = [0.12, 0.19, 0.32, 1.0];
+    let skin = [0.88, 0.66, 0.48, 1.0];
+    let dark = [0.10, 0.12, 0.16, 1.0];
+    let parts = [
+        ("Player_Torso", ObjectKind::Cylinder, Vec3::new(0.0, 2.35, 0.0), Vec3::new(0.68, 0.85, 0.48), shirt, LimbRole::Torso, Quat::IDENTITY),
+        ("Player_Head", ObjectKind::Sphere, Vec3::new(0.0, 3.65, 0.0), Vec3::splat(0.46), skin, LimbRole::Head, Quat::IDENTITY),
+        ("Player_LeftArm", ObjectKind::Cylinder, Vec3::new(-0.88, 2.36, 0.0), Vec3::new(0.24, 0.78, 0.24), skin, LimbRole::LeftArm, Quat::from_rotation_z(-0.08)),
+        ("Player_RightArm", ObjectKind::Cylinder, Vec3::new(0.88, 2.36, 0.0), Vec3::new(0.24, 0.78, 0.24), skin, LimbRole::RightArm, Quat::from_rotation_z(0.08)),
+        ("Player_LeftLeg", ObjectKind::Cylinder, Vec3::new(-0.34, 0.85, 0.0), Vec3::new(0.29, 0.82, 0.29), pants, LimbRole::LeftLeg, Quat::IDENTITY),
+        ("Player_RightLeg", ObjectKind::Cylinder, Vec3::new(0.34, 0.85, 0.0), Vec3::new(0.29, 0.82, 0.29), pants, LimbRole::RightLeg, Quat::IDENTITY),
+    ];
+
+    let mut last = None;
+    for (name, kind, position, scale, color, role, rotation) in parts {
+        last = Some(spawn_character_part(
+            commands, meshes, materials, state, name, kind, position, scale, color, role, rotation,
+        ));
+    }
+
+    // Small shoes make the placeholder rig easier to read in the viewport.
+    for (name, x) in [("Player_LeftFoot", -0.34), ("Player_RightFoot", 0.34)] {
+        let id = state.next_id;
+        state.next_id += 1;
+        last = Some(commands.spawn((
+            Mesh3d(meshes.add(Cuboid::new(0.62, 0.28, 0.86))),
+            MeshMaterial3d(materials.add(material_for_color(dark))),
+            Transform::from_xyz(x, 0.22, -0.12),
+            Name::new(name.to_string()),
+            EditorObject {
+                id,
+                kind: ObjectKind::Block,
+                color: dark,
+                anchored: true,
+                velocity: Vec3::ZERO,
+            },
+        )).id());
+    }
+
+    state.selected = last;
+    state.status = "Добавлен базовый персонаж Player (цилиндрический R6-прототип)".to_string();
+}
+
 fn camera_controls(
     time: Res<Time>,
     keyboard: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut mouse_motion: EventReader<MouseMotion>,
     mut mouse_wheel: EventReader<MouseWheel>,
+    mut contexts: EguiContexts,
     mut orbit: ResMut<OrbitCamera>,
+    state: Res<EditorState>,
+    objects: Query<&GlobalTransform>,
     mut cameras: Query<&mut Transform, With<EditorCamera>>,
 ) {
+    let context = contexts.ctx_mut();
+    let pointer_over_ui = context.is_pointer_over_area();
+    let keyboard_over_ui = context.wants_keyboard_input();
     let dt = time.delta_secs();
 
-    if mouse_buttons.pressed(MouseButton::Right) {
-        for event in mouse_motion.read() {
-            orbit.yaw -= event.delta.x * 0.006;
-            orbit.pitch = (orbit.pitch + event.delta.y * 0.006).clamp(0.08, 1.48);
+    let mut motions = Vec::new();
+    for event in mouse_motion.read() {
+        motions.push(event.delta);
+    }
+
+    if !pointer_over_ui && mouse_buttons.pressed(MouseButton::Right) {
+        for delta in &motions {
+            // Roblox-style orbit: dragging right turns the view right; dragging down looks down.
+            orbit.yaw += delta.x * 0.0055;
+            orbit.pitch = (orbit.pitch - delta.y * 0.0055).clamp(-1.35, 1.35);
         }
-    } else {
-        for _ in mouse_motion.read() {}
+    } else if !pointer_over_ui && mouse_buttons.pressed(MouseButton::Middle) {
+        let pan_speed = (orbit.distance * 0.0018).max(0.006);
+        let right = Vec3::new(orbit.yaw.sin(), 0.0, -orbit.yaw.cos());
+        for delta in &motions {
+            orbit.focus += right * (-delta.x * pan_speed);
+            orbit.focus += Vec3::Y * (delta.y * pan_speed);
+        }
     }
 
     for event in mouse_wheel.read() {
-        orbit.distance = (orbit.distance - event.y * 1.2).clamp(3.0, 100.0);
+        if !pointer_over_ui {
+            orbit.distance = (orbit.distance * (-event.y * 0.12).exp()).clamp(2.0, 180.0);
+        }
     }
 
-    let mut movement = Vec3::ZERO;
-    let forward = Vec3::new(-orbit.yaw.cos(), 0.0, -orbit.yaw.sin());
-    let right = Vec3::new(orbit.yaw.sin(), 0.0, -orbit.yaw.cos());
+    if !keyboard_over_ui {
+        if keyboard.just_pressed(KeyCode::KeyF) {
+            if let Some(entity) = state.selected {
+                if let Ok(global) = objects.get(entity) {
+                    orbit.focus = global.translation();
+                }
+            }
+        }
 
-    if keyboard.pressed(KeyCode::KeyW) {
-        movement += forward;
-    }
-    if keyboard.pressed(KeyCode::KeyS) {
-        movement -= forward;
-    }
-    if keyboard.pressed(KeyCode::KeyD) {
-        movement += right;
-    }
-    if keyboard.pressed(KeyCode::KeyA) {
-        movement -= right;
-    }
-    if keyboard.pressed(KeyCode::KeyE) {
-        movement += Vec3::Y;
-    }
-    if keyboard.pressed(KeyCode::KeyQ) {
-        movement -= Vec3::Y;
-    }
+        let forward = Vec3::new(-orbit.yaw.cos(), 0.0, -orbit.yaw.sin());
+        let right = Vec3::new(orbit.yaw.sin(), 0.0, -orbit.yaw.cos());
+        let mut movement = Vec3::ZERO;
 
-    if movement.length_squared() > 0.0 {
-        let speed = (orbit.distance * 0.7).max(4.0) * dt;
-        orbit.focus += movement.normalize() * speed;
+        if keyboard.pressed(KeyCode::KeyW) { movement += forward; }
+        if keyboard.pressed(KeyCode::KeyS) { movement -= forward; }
+        if keyboard.pressed(KeyCode::KeyD) { movement += right; }
+        if keyboard.pressed(KeyCode::KeyA) { movement -= right; }
+        if keyboard.pressed(KeyCode::KeyE) { movement += Vec3::Y; }
+        if keyboard.pressed(KeyCode::KeyQ) { movement -= Vec3::Y; }
+
+        if movement.length_squared() > 0.0 {
+            let boost = if keyboard.pressed(KeyCode::ShiftLeft) || keyboard.pressed(KeyCode::ShiftRight) { 3.5 } else { 1.0 };
+            let speed = (orbit.distance * 0.55).clamp(5.0, 35.0) * boost;
+            orbit.focus += movement.normalize() * speed * dt;
+        }
     }
 
     let horizontal = orbit.pitch.cos();
@@ -313,10 +524,211 @@ fn camera_controls(
     }
 }
 
+fn make_view_ray(
+    cursor: Vec2,
+    cameras: &Query<(&Camera, &GlobalTransform), With<EditorCamera>>,
+) -> Option<(Vec3, Vec3)> {
+    let (camera, camera_transform) = cameras.iter().next()?;
+    let ray = camera.viewport_to_world(camera_transform, cursor).ok()?;
+    Some((ray.origin, ray.direction.as_vec3()))
+}
+
+fn ray_aabb(origin: Vec3, direction: Vec3, center: Vec3, half: Vec3) -> Option<f32> {
+    let min = center - half;
+    let max = center + half;
+    let mut near = 0.0_f32;
+    let mut far = f32::INFINITY;
+
+    for axis in 0..3 {
+        let o = origin[axis];
+        let d = direction[axis];
+        if d.abs() < 0.000001 {
+            if o < min[axis] || o > max[axis] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t1 = (min[axis] - o) * inv;
+            let mut t2 = (max[axis] - o) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            near = near.max(t1);
+            far = far.min(t2);
+            if near > far {
+                return None;
+            }
+        }
+    }
+
+    if far >= 0.0 { Some(near) } else { None }
+}
+
+fn object_world_half_extents(global: &GlobalTransform, object: &EditorObject) -> Vec3 {
+    let matrix = global.compute_matrix();
+    let local = object.kind.half_extents();
+    let x = matrix.transform_vector3(Vec3::X);
+    let y = matrix.transform_vector3(Vec3::Y);
+    let z = matrix.transform_vector3(Vec3::Z);
+    x.abs() * local.x + y.abs() * local.y + z.abs() * local.z
+}
+
+fn ray_to_horizontal_plane(origin: Vec3, direction: Vec3, y: f32) -> Option<Vec3> {
+    if direction.y.abs() < 0.00001 {
+        return None;
+    }
+    let distance = (y - origin.y) / direction.y;
+    if distance < 0.0 {
+        return None;
+    }
+    Some(origin + direction * distance)
+}
+
+fn viewport_interaction(
+    mut contexts: EguiContexts,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    keyboard: Res<ButtonInput<KeyCode>>,
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    cameras: Query<(&Camera, &GlobalTransform), With<EditorCamera>>,
+    mut state: ResMut<EditorState>,
+    mut drag: ResMut<DragState>,
+    mut objects: Query<(Entity, &GlobalTransform, &mut Transform, &EditorObject)>,
+) {
+    let context = contexts.ctx_mut();
+    let pointer_over_ui = context.is_pointer_over_area();
+    if !context.wants_keyboard_input() {
+        if keyboard.just_pressed(KeyCode::Digit1) { state.tool = TransformTool::Select; }
+        if keyboard.just_pressed(KeyCode::Digit2) { state.tool = TransformTool::Move; }
+        if keyboard.just_pressed(KeyCode::Digit3) { state.tool = TransformTool::Scale; }
+        if keyboard.just_pressed(KeyCode::Digit4) { state.tool = TransformTool::Rotate; }
+        if keyboard.just_pressed(KeyCode::Escape) { drag.active = false; }
+    }
+
+    let Some(window) = windows.iter().next() else { return; };
+    let Some(cursor) = window.cursor_position() else { return; };
+
+    if mouse_buttons.just_pressed(MouseButton::Left) && !pointer_over_ui {
+        let mut picked: Option<(Entity, f32)> = None;
+        if let Some((origin, direction)) = make_view_ray(cursor, &cameras) {
+            for (entity, global, _, object) in objects.iter_mut() {
+                let half = object_world_half_extents(global, object) * 1.06;
+                if let Some(distance) = ray_aabb(origin, direction, global.translation(), half) {
+                    if picked.map(|(_, best)| distance < best).unwrap_or(true) {
+                        picked = Some((entity, distance));
+                    }
+                }
+            }
+        }
+
+        drag.active = false;
+        if let Some((entity, _)) = picked {
+            state.selected = Some(entity);
+            state.status = "Объект выбран в 3D-сцене".to_string();
+
+            if state.tool != TransformTool::Select {
+                if let Ok((_, _, transform, _)) = objects.get_mut(entity) {
+                    drag.entity = Some(entity);
+                    drag.start_cursor = cursor;
+                    drag.start_transform = transform.clone();
+                    drag.plane_y = transform.translation.y;
+                    if state.tool == TransformTool::Move {
+                        if let Some((origin, direction)) = make_view_ray(cursor, &cameras) {
+                            if let Some(point) = ray_to_horizontal_plane(origin, direction, drag.plane_y) {
+                                drag.grab_offset = transform.translation - point;
+                            } else {
+                                drag.grab_offset = Vec3::ZERO;
+                            }
+                        }
+                    }
+                    drag.active = true;
+                }
+            }
+        } else {
+            state.selected = None;
+            state.status = "Ничего не выбрано".to_string();
+        }
+    }
+
+    if drag.active && mouse_buttons.pressed(MouseButton::Left) {
+        if let Some(entity) = drag.entity {
+            if let Ok((_, _, mut transform, _)) = objects.get_mut(entity) {
+                match state.tool {
+                    TransformTool::Select => {}
+                    TransformTool::Move => {
+                        if let Some((origin, direction)) = make_view_ray(cursor, &cameras) {
+                            if let Some(point) = ray_to_horizontal_plane(origin, direction, drag.plane_y) {
+                                let mut position = point + drag.grab_offset;
+                                if state.snap_enabled {
+                                    position.x = position.x.round();
+                                    position.z = position.z.round();
+                                }
+                                transform.translation = position;
+                            }
+                        }
+                    }
+                    TransformTool::Rotate => {
+                        let amount = (cursor.x - drag.start_cursor.x) * 0.012;
+                        transform.rotation = drag.start_transform.rotation * Quat::from_rotation_y(amount);
+                    }
+                    TransformTool::Scale => {
+                        let factor = (1.0 - (cursor.y - drag.start_cursor.y) * 0.01).clamp(0.05, 20.0);
+                        transform.scale = (drag.start_transform.scale * factor).max(Vec3::splat(0.05));
+                    }
+                }
+            }
+        }
+    }
+
+    if !mouse_buttons.pressed(MouseButton::Left) {
+        drag.active = false;
+        drag.entity = None;
+    }
+}
+
+fn draw_selection(
+    mut gizmos: Gizmos,
+    state: Res<EditorState>,
+    objects: Query<(&GlobalTransform, &EditorObject)>,
+) {
+    let Some(entity) = state.selected else { return; };
+    let Ok((global, object)) = objects.get(entity) else { return; };
+
+    let center = global.translation();
+    let half = object_world_half_extents(global, object);
+    let min = center - half;
+    let max = center + half;
+    let corners = [
+        Vec3::new(min.x, min.y, min.z),
+        Vec3::new(max.x, min.y, min.z),
+        Vec3::new(max.x, max.y, min.z),
+        Vec3::new(min.x, max.y, min.z),
+        Vec3::new(min.x, min.y, max.z),
+        Vec3::new(max.x, min.y, max.z),
+        Vec3::new(max.x, max.y, max.z),
+        Vec3::new(min.x, max.y, max.z),
+    ];
+    let edges = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ];
+    let outline = Color::srgb(0.15, 0.68, 1.0);
+    for (a, b) in edges {
+        gizmos.line(corners[a], corners[b], outline);
+    }
+
+    if state.tool == TransformTool::Move {
+        gizmos.line(center, center + Vec3::X * 2.5, Color::srgb(0.95, 0.22, 0.20));
+        gizmos.line(center, center + Vec3::Y * 2.5, Color::srgb(0.25, 0.90, 0.35));
+        gizmos.line(center, center + Vec3::Z * 2.5, Color::srgb(0.20, 0.45, 1.0));
+    }
+}
+
 fn editor_ui(
     mut contexts: EguiContexts,
     mut commands: Commands,
     mut state: ResMut<EditorState>,
+    mut scripts: ResMut<ScriptWorkspace>,
     mut objects: Query<(
         Entity,
         &mut Transform,
@@ -324,146 +736,180 @@ fn editor_ui(
         &mut EditorObject,
         &Mesh3d,
         &MeshMaterial3d<StandardMaterial>,
+        Option<&CharacterLimb>,
     )>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let ctx = contexts.ctx_mut();
-    ctx.set_visuals(egui::Visuals::dark());
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = egui::Color32::from_rgb(27, 30, 37);
+    visuals.window_fill = egui::Color32::from_rgb(30, 34, 42);
+    visuals.extreme_bg_color = egui::Color32::from_rgb(17, 19, 24);
+    visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(37, 42, 52);
+    visuals.selection.bg_fill = egui::Color32::from_rgb(35, 105, 166);
+    ctx.set_visuals(visuals);
 
-    let rows: Vec<(Entity, String, ObjectKind)> = objects.iter_mut()
-        .map(|(entity, _, name, object, _, _)| {
-            (entity, name.as_str().to_string(), object.kind)
-        })
+    let rows: Vec<(Entity, String, ObjectKind)> = objects
+        .iter_mut()
+        .map(|(entity, _, name, object, _, _, _)| (entity, name.as_str().to_string(), object.kind))
         .collect();
 
     let mut create_kind: Option<ObjectKind> = None;
+    let mut create_player = false;
     let mut delete_selected = false;
     let mut duplicate_selected = false;
     let mut save_project = false;
     let mut load_project = false;
+    let mut new_script = false;
+    let mut delete_script = false;
+    let mut run_script_source: Option<String> = None;
 
     egui::TopBottomPanel::top("realengine_toolbar")
-        .exact_height(44.0)
+        .exact_height(72.0)
         .show(ctx, |ui| {
-            ui.horizontal_centered(|ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
                 ui.heading(
                     egui::RichText::new("RealEngine")
                         .strong()
                         .color(egui::Color32::from_rgb(105, 180, 255)),
                 );
+                ui.label(egui::RichText::new("STUDIO").small().strong().color(egui::Color32::LIGHT_GRAY));
                 ui.separator();
 
-                if ui.button("＋ Блок").clicked() {
-                    create_kind = Some(ObjectKind::Block);
+                if ui.selectable_label(state.tool == TransformTool::Select, "↖ Выбор [1]").clicked() {
+                    state.tool = TransformTool::Select;
                 }
-                if ui.button("＋ Сфера").clicked() {
-                    create_kind = Some(ObjectKind::Sphere);
+                if ui.selectable_label(state.tool == TransformTool::Move, "✥ Переместить [2]").clicked() {
+                    state.tool = TransformTool::Move;
                 }
-                if ui.button("＋ Цилиндр").clicked() {
-                    create_kind = Some(ObjectKind::Cylinder);
+                if ui.selectable_label(state.tool == TransformTool::Rotate, "⟳ Вращать [3]").clicked() {
+                    state.tool = TransformTool::Rotate;
+                }
+                if ui.selectable_label(state.tool == TransformTool::Scale, "□ Масштаб [4]").clicked() {
+                    state.tool = TransformTool::Scale;
                 }
 
                 ui.separator();
-                if ui.button("Копировать").clicked() {
-                    duplicate_selected = true;
-                }
-                if ui.button("Удалить").clicked() {
-                    delete_selected = true;
-                }
+                if ui.button("＋ Блок").clicked() { create_kind = Some(ObjectKind::Block); }
+                if ui.button("＋ Сфера").clicked() { create_kind = Some(ObjectKind::Sphere); }
+                if ui.button("＋ Цилиндр").clicked() { create_kind = Some(ObjectKind::Cylinder); }
+                if ui.button("♟ Персонаж").clicked() { create_player = true; }
+
+                ui.separator();
+                if ui.button("Копировать").clicked() { duplicate_selected = true; }
+                if ui.button("Удалить").clicked() { delete_selected = true; }
+                ui.checkbox(&mut state.snap_enabled, "Привязка 1");
 
                 ui.separator();
                 let play_label = if state.playing { "■ Стоп" } else { "▶ Играть" };
                 if ui.button(play_label).clicked() {
                     state.playing = !state.playing;
                     state.status = if state.playing {
-                        "Режим игры запущен".to_string()
+                        "Запущен тестовый режим. Процедурная анимация персонажа активна.".to_string()
                     } else {
-                        "Режим игры остановлен".to_string()
+                        "Тестовый режим остановлен".to_string()
                     };
                 }
+            });
 
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Проект").strong());
+                ui.add(egui::TextEdit::singleline(&mut state.project_path).desired_width(260.0));
+                if ui.button("Сохранить").clicked() { save_project = true; }
+                if ui.button("Открыть").clicked() { load_project = true; }
                 ui.separator();
-                ui.label("Файл:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.project_path)
-                        .desired_width(170.0),
-                );
-                if ui.button("Сохранить").clicked() {
-                    save_project = true;
+                if ui.selectable_label(state.script_panel_open, "▤ Script Editor").clicked() {
+                    state.script_panel_open = !state.script_panel_open;
                 }
-                if ui.button("Открыть").clicked() {
-                    load_project = true;
+                if ui.button("＋ Script").clicked() {
+                    new_script = true;
+                    state.script_panel_open = true;
                 }
+                ui.separator();
+                ui.label(egui::RichText::new(format!("Инструмент: {}", state.tool.title())).small().color(egui::Color32::LIGHT_BLUE));
+                ui.label(egui::RichText::new("ПКМ — камера • F — фокус").small().color(egui::Color32::GRAY));
             });
         });
 
     egui::SidePanel::left("realengine_explorer")
-        .default_width(228.0)
+        .default_width(242.0)
         .resizable(true)
         .show(ctx, |ui| {
-            ui.heading("Обозреватель");
-            ui.label(
-                egui::RichText::new("СЦЕНА")
-                    .small()
-                    .color(egui::Color32::from_rgb(120, 160, 205)),
-            );
+            ui.horizontal(|ui| {
+                ui.heading("Explorer");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("＋").clicked() { create_kind = Some(ObjectKind::Block); }
+                });
+            });
             ui.separator();
+            ui.label(egui::RichText::new("WORKSPACE").small().strong().color(egui::Color32::from_rgb(110, 170, 220)));
 
             for (entity, name, kind) in &rows {
                 let selected = state.selected == Some(*entity);
-                let label = format!("  {}   {}", kind.label(), name);
+                let label = format!("▣  {}  {}", kind.label(), name);
                 if ui.selectable_label(selected, label).clicked() {
                     state.selected = Some(*entity);
                 }
             }
 
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             ui.separator();
-            ui.heading("Создать");
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Блок").clicked() {
-                    create_kind = Some(ObjectKind::Block);
-                }
-                if ui.button("Сфера").clicked() {
-                    create_kind = Some(ObjectKind::Sphere);
-                }
-                if ui.button("Цилиндр").clicked() {
-                    create_kind = Some(ObjectKind::Cylinder);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("SCRIPTS").small().strong().color(egui::Color32::from_rgb(110, 170, 220)));
+                if ui.small_button("＋").clicked() {
+                    new_script = true;
+                    state.script_panel_open = true;
                 }
             });
+            for (index, script) in scripts.documents.iter().enumerate() {
+                let selected = scripts.selected == Some(index);
+                if ui.selectable_label(selected, format!("▤  {}", script.name)).clicked() {
+                    scripts.selected = Some(index);
+                    state.script_panel_open = true;
+                }
+            }
 
-            ui.add_space(12.0);
-            ui.label("Подсказки");
-            ui.small("ПКМ + мышь — вращение камеры");
-            ui.small("Колесо — приближение");
-            ui.small("WASD — перемещение камеры");
-            ui.small("Q / E — вниз / вверх");
+            ui.add_space(10.0);
+            ui.separator();
+            ui.label(egui::RichText::new("КАМЕРА").small().strong().color(egui::Color32::from_rgb(110, 170, 220)));
+            ui.small("ПКМ + мышь — вращение");
+            ui.small("Колесо — плавный зум");
+            ui.small("Средняя кнопка — панорама");
+            ui.small("WASD / Q / E — полёт");
+            ui.small("Shift — ускорение, F — фокус");
+            ui.small("ЛКМ — выбрать / двигать объект");
+            ui.small("1 / 2 / 3 / 4 — инструменты");
         });
 
     egui::SidePanel::right("realengine_inspector")
-        .default_width(286.0)
+        .default_width(300.0)
         .resizable(true)
         .show(ctx, |ui| {
-            ui.heading("Свойства");
+            ui.heading("Properties");
             ui.separator();
 
             if let Some(selected) = state.selected {
                 match objects.get_mut(selected) {
-                    Ok((_, mut transform, mut name, mut object, _, material_handle)) => {
+                    Ok((_, mut transform, mut name, mut object, _, material_handle, character_limb)) => {
                         ui.label(
                             egui::RichText::new(object.kind.label())
+                                .strong()
                                 .color(egui::Color32::from_rgb(105, 180, 255)),
                         );
+                        if character_limb.is_some() {
+                            ui.label(egui::RichText::new("Player rig part").small().color(egui::Color32::LIGHT_GREEN));
+                        }
 
                         let mut object_name = name.as_str().to_string();
-                        ui.label("Имя");
+                        ui.label("Name");
                         if ui.text_edit_singleline(&mut object_name).changed() {
                             *name = Name::new(object_name);
                         }
 
                         ui.add_space(8.0);
-                        ui.collapsing("Положение", |ui| {
+                        ui.collapsing("Transform / Position", |ui| {
                             ui.horizontal(|ui| {
                                 ui.label("X");
                                 ui.add(egui::DragValue::new(&mut transform.translation.x).speed(0.1));
@@ -478,16 +924,14 @@ fn editor_ui(
                             });
                         });
 
-                        ui.collapsing("Вращение", |ui| {
+                        ui.collapsing("Orientation", |ui| {
                             let (rx, ry, rz) = transform.rotation.to_euler(EulerRot::XYZ);
                             let mut degrees = [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()];
                             let mut changed = false;
                             for (axis, value) in ["X", "Y", "Z"].iter().zip(degrees.iter_mut()) {
                                 ui.horizontal(|ui| {
                                     ui.label(*axis);
-                                    changed |= ui
-                                        .add(egui::DragValue::new(value).speed(1.0).suffix("°"))
-                                        .changed();
+                                    changed |= ui.add(egui::DragValue::new(value).speed(1.0).suffix("°")).changed();
                                 });
                             }
                             if changed {
@@ -500,7 +944,7 @@ fn editor_ui(
                             }
                         });
 
-                        ui.collapsing("Размер", |ui| {
+                        ui.collapsing("Size", |ui| {
                             ui.horizontal(|ui| {
                                 ui.label("X");
                                 ui.add(egui::DragValue::new(&mut transform.scale.x).speed(0.05).range(0.05..=100.0));
@@ -515,7 +959,7 @@ fn editor_ui(
                             });
                         });
 
-                        ui.collapsing("Внешний вид", |ui| {
+                        ui.collapsing("Appearance", |ui| {
                             let mut color = egui::Color32::from_rgba_unmultiplied(
                                 (object.color[0] * 255.0) as u8,
                                 (object.color[1] * 255.0) as u8,
@@ -540,51 +984,228 @@ fn editor_ui(
                             }
                         });
 
-                        ui.add_space(6.0);
-                        ui.checkbox(&mut object.anchored, "Закреплён (Anchored)");
+                        ui.checkbox(&mut object.anchored, "Anchored");
+                        ui.label(egui::RichText::new(format!("Object ID: {}", object.id)).small().color(egui::Color32::GRAY));
                     }
                     Err(_) => {
                         ui.label("Объект больше не существует.");
                     }
                 }
             } else {
-                ui.label("Выбери объект в обозревателе.");
-                ui.small("Здесь появятся его параметры: положение, вращение, размер и цвет.");
+                ui.label("Выбери объект в Explorer или прямо в 3D-сцене.");
+                ui.small("Здесь можно менять Position, Orientation, Size, Color и Anchored.");
             }
         });
+
+    if state.script_panel_open {
+        egui::TopBottomPanel::bottom("realengine_script_editor")
+            .default_height(245.0)
+            .min_height(140.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("Script Editor");
+                    ui.separator();
+                    if ui.button("＋ New Script").clicked() { new_script = true; }
+                    if ui.button("▶ Run").clicked() {
+                        if let Some(index) = scripts.selected {
+                            if let Some(document) = scripts.documents.get(index) {
+                                run_script_source = Some(document.source.clone());
+                            }
+                        }
+                    }
+                    if ui.button("Удалить Script").clicked() { delete_script = true; }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Скрыть").clicked() { state.script_panel_open = false; }
+                    });
+                    ui.label(egui::RichText::new("Rhai • встроенный язык скриптов RealEngine").small().color(egui::Color32::GRAY));
+                });
+                ui.separator();
+
+                ui.columns(3, |columns| {
+                    columns[0].set_min_width(150.0);
+                    columns[0].label("Documents");
+                    for (index, document) in scripts.documents.iter().enumerate() {
+                        if columns[0].selectable_label(scripts.selected == Some(index), &document.name).clicked() {
+                            scripts.selected = Some(index);
+                        }
+                    }
+
+                    if let Some(index) = scripts.selected {
+                        if let Some(document) = scripts.documents.get_mut(index) {
+                            columns[1].label("Source");
+                            columns[1].add(
+                                egui::TextEdit::multiline(&mut document.source)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_rows(9)
+                                    .code_editor(),
+                            );
+                        } else {
+                            columns[1].label("Создай новый Script.");
+                        }
+                    } else {
+                        columns[1].label("Создай новый Script, чтобы начать писать код.");
+                    }
+
+                    columns[2].label("Output");
+                    egui::ScrollArea::vertical().stick_to_bottom(true).show(&mut columns[2], |ui| {
+                        for line in &scripts.output {
+                            ui.monospace(line);
+                        }
+                    });
+                });
+            });
+    }
 
     egui::TopBottomPanel::bottom("realengine_status")
         .exact_height(26.0)
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
-                let mode = if state.playing { "ИГРА" } else { "РЕДАКТОР" };
+                let mode = if state.playing { "PLAY" } else { "EDIT" };
                 ui.label(
                     egui::RichText::new(mode)
                         .strong()
-                        .color(if state.playing {
-                            egui::Color32::LIGHT_GREEN
-                        } else {
-                            egui::Color32::from_rgb(110, 180, 255)
-                        }),
+                        .color(if state.playing { egui::Color32::LIGHT_GREEN } else { egui::Color32::from_rgb(110, 180, 255) }),
                 );
                 ui.separator();
                 ui.label(&state.status);
                 ui.separator();
                 ui.label(format!("Объектов: {}", rows.len()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label("RealEngine 0.1.0");
+                    ui.label("RealEngine Studio 0.2.0");
                 });
             });
         });
 
+    if new_script {
+        let number = scripts.documents.len() + 1;
+        scripts.documents.push(ScriptDocument {
+            name: format!("Script{number}"),
+            source: String::from(
+                "// RealEngine uses Rhai scripts.\n\
+                 print(\"Hello from RealEngine!\");\n\
+                 \n\
+                 // Create a block at x=0, y=3, z=0:\n\
+                 spawn_block(0.0, 3.0, 0.0);\n\
+                 \n\
+                 // Move an object by its Object ID:\n\
+                 // set_object_position(1, 0.0, 2.0, 0.0);\n"
+            ),
+        });
+        scripts.selected = Some(scripts.documents.len() - 1);
+        state.script_panel_open = true;
+        state.status = "Создан новый Script".to_string();
+    }
+
+    if delete_script {
+        if let Some(index) = scripts.selected {
+            if index < scripts.documents.len() {
+                scripts.documents.remove(index);
+                scripts.selected = if scripts.documents.is_empty() { None } else { Some(0) };
+                state.status = "Script удалён".to_string();
+            }
+        }
+    }
+
+    if let Some(source) = run_script_source {
+        let queued = Arc::new(Mutex::new(Vec::<ScriptCommand>::new()));
+        let print_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let mut engine = Engine::new();
+        let print_target = print_lines.clone();
+        engine.on_print(move |line| {
+            if let Ok(mut output) = print_target.lock() {
+                output.push(line.to_string());
+            }
+        });
+
+        let q = queued.clone();
+        engine.register_fn("spawn_block", move |x: f64, y: f64, z: f64| {
+            if let Ok(mut commands) = q.lock() {
+                commands.push(ScriptCommand::SpawnBlock(Vec3::new(x as f32, y as f32, z as f32)));
+            }
+        });
+
+        let q = queued.clone();
+        engine.register_fn("set_object_position", move |id: i64, x: f64, y: f64, z: f64| {
+            if let Ok(mut commands) = q.lock() {
+                commands.push(ScriptCommand::SetPosition(id as u32, Vec3::new(x as f32, y as f32, z as f32)));
+            }
+        });
+
+        let q = queued.clone();
+        engine.register_fn("set_object_color", move |id: i64, r: f64, g: f64, b: f64| {
+            if let Ok(mut commands) = q.lock() {
+                commands.push(ScriptCommand::SetColor(id as u32, [
+                    r.clamp(0.0, 1.0) as f32,
+                    g.clamp(0.0, 1.0) as f32,
+                    b.clamp(0.0, 1.0) as f32,
+                    1.0,
+                ]));
+            }
+        });
+
+        let q = queued.clone();
+        engine.register_fn("set_anchored", move |id: i64, anchored: bool| {
+            if let Ok(mut commands) = q.lock() {
+                commands.push(ScriptCommand::SetAnchored(id as u32, anchored));
+            }
+        });
+
+        let result = engine.eval::<rhai::Dynamic>(&source);
+        if let Ok(lines) = print_lines.lock() {
+            for line in lines.iter() {
+                scripts.output.push(format!("> {line}"));
+            }
+        }
+        match result {
+            Ok(_) => scripts.output.push("✓ Script выполнен".to_string()),
+            Err(error) => scripts.output.push(format!("✕ Script error: {error}")),
+        }
+
+        let pending = queued.lock().map(|mut list| std::mem::take(&mut *list)).unwrap_or_default();
+        for command in pending {
+            match command {
+                ScriptCommand::SpawnBlock(position) => {
+                    let entity = spawn_new_object(
+                        &mut commands, &mut meshes, &mut materials, &mut state, ObjectKind::Block,
+                    );
+                    commands.entity(entity).insert(Transform::from_translation(position));
+                }
+                ScriptCommand::SetPosition(id, position) => {
+                    for (_, mut transform, _, object, _, _, _) in objects.iter_mut() {
+                        if object.id == id { transform.translation = position; }
+                    }
+                }
+                ScriptCommand::SetColor(id, color) => {
+                    for (_, _, _, mut object, _, material, _) in objects.iter_mut() {
+                        if object.id == id {
+                            object.color = color;
+                            if let Some(asset) = materials.get_mut(&material.0) {
+                                asset.base_color = Color::srgba(color[0], color[1], color[2], color[3]);
+                            }
+                        }
+                    }
+                }
+                ScriptCommand::SetAnchored(id, anchored) => {
+                    for (_, _, _, mut object, _, _, _) in objects.iter_mut() {
+                        if object.id == id { object.anchored = anchored; }
+                    }
+                }
+            }
+        }
+        if scripts.output.len() > 150 {
+            let excess = scripts.output.len() - 150;
+            scripts.output.drain(0..excess);
+        }
+    }
+
     if let Some(kind) = create_kind {
-        spawn_new_object(
-            &mut commands,
-            &mut meshes,
-            &mut materials,
-            &mut state,
-            kind,
-        );
+        spawn_new_object(&mut commands, &mut meshes, &mut materials, &mut state, kind);
+    }
+
+    if create_player {
+        spawn_player(&mut commands, &mut meshes, &mut materials, &mut state);
     }
 
     if delete_selected {
@@ -596,7 +1217,7 @@ fn editor_ui(
 
     if duplicate_selected {
         if let Some(entity) = state.selected {
-            if let Ok((_, transform, name, object, mesh, material)) = objects.get(entity) {
+            if let Ok((_, transform, name, object, mesh, material, character_limb)) = objects.get(entity) {
                 let mut copy = object.clone();
                 copy.id = state.next_id;
                 copy.velocity = Vec3::ZERO;
@@ -611,6 +1232,9 @@ fn editor_ui(
                         copy,
                     ))
                     .id();
+                if let Some(limb) = character_limb {
+                    commands.entity(new_entity).insert(*limb);
+                }
                 state.selected = Some(new_entity);
                 state.status = "Объект скопирован".to_string();
             }
@@ -618,8 +1242,9 @@ fn editor_ui(
     }
 
     if save_project {
-        let saved_objects: Vec<SavedObject> = objects.iter_mut()
-            .map(|(_, transform, name, object, _, _)| SavedObject {
+        let saved_objects: Vec<SavedObject> = objects
+            .iter_mut()
+            .map(|(_, transform, name, object, _, _, character_limb)| SavedObject {
                 id: object.id,
                 name: name.as_str().to_string(),
                 kind: object.kind,
@@ -628,20 +1253,20 @@ fn editor_ui(
                 scale: transform.scale.to_array(),
                 color: object.color,
                 anchored: object.anchored,
+                character_role: character_limb.map(|limb| limb.role),
             })
             .collect();
 
         let project = ProjectFile {
-            format_version: 1,
+            format_version: 2,
             name: state.project_name.clone(),
             objects: saved_objects,
+            scripts: scripts.documents.clone(),
         };
 
         match serde_json::to_string_pretty(&project)
             .map_err(|error| error.to_string())
-            .and_then(|json| {
-                std::fs::write(&state.project_path, json).map_err(|error| error.to_string())
-            }) {
+            .and_then(|json| std::fs::write(&state.project_path, json).map_err(|error| error.to_string())) {
             Ok(()) => state.status = format!("Проект сохранён: {}", state.project_path),
             Err(error) => state.status = format!("Ошибка сохранения: {error}"),
         }
@@ -650,12 +1275,9 @@ fn editor_ui(
     if load_project {
         match std::fs::read_to_string(&state.project_path)
             .map_err(|error| error.to_string())
-            .and_then(|contents| {
-                serde_json::from_str::<ProjectFile>(&contents).map_err(|error| error.to_string())
-            }) {
+            .and_then(|contents| serde_json::from_str::<ProjectFile>(&contents).map_err(|error| error.to_string())) {
             Ok(project) => {
-                let old_entities: Vec<Entity> =
-                    objects.iter_mut().map(|(entity, _, _, _, _, _)| entity).collect();
+                let old_entities: Vec<Entity> = objects.iter_mut().map(|(entity, _, _, _, _, _, _)| entity).collect();
                 for entity in old_entities {
                     commands.entity(entity).despawn();
                 }
@@ -666,34 +1288,36 @@ fn editor_ui(
                     highest_id = highest_id.max(saved.id);
                     let mesh = mesh_for_kind(saved.kind, &mut meshes);
                     let material = materials.add(material_for_color(saved.color));
-                    let entity = commands
-                        .spawn((
-                            Mesh3d(mesh),
-                            MeshMaterial3d(material),
-                            Transform {
-                                translation: Vec3::from_array(saved.position),
-                                rotation: Quat::from_array(saved.rotation),
-                                scale: Vec3::from_array(saved.scale),
-                            },
-                            Name::new(saved.name),
-                            EditorObject {
-                                id: saved.id,
-                                kind: saved.kind,
-                                color: saved.color,
-                                anchored: saved.anchored,
-                                velocity: Vec3::ZERO,
-                            },
-                        ))
-                        .id();
-
-                    if first_entity.is_none() {
-                        first_entity = Some(entity);
+                    let transform = Transform {
+                        translation: Vec3::from_array(saved.position),
+                        rotation: Quat::from_array(saved.rotation),
+                        scale: Vec3::from_array(saved.scale),
+                    };
+                    let mut spawned = commands.spawn((
+                        Mesh3d(mesh),
+                        MeshMaterial3d(material),
+                        transform.clone(),
+                        Name::new(saved.name),
+                        EditorObject {
+                            id: saved.id,
+                            kind: saved.kind,
+                            color: saved.color,
+                            anchored: saved.anchored,
+                            velocity: Vec3::ZERO,
+                        },
+                    ));
+                    if let Some(role) = saved.character_role {
+                        spawned.insert(CharacterLimb { role, base_rotation: transform.rotation });
                     }
+                    let entity = spawned.id();
+                    if first_entity.is_none() { first_entity = Some(entity); }
                 }
 
                 state.selected = first_entity;
                 state.next_id = highest_id + 1;
                 state.project_name = project.name;
+                scripts.documents = project.scripts;
+                scripts.selected = if scripts.documents.is_empty() { None } else { Some(0) };
                 state.status = format!("Проект загружен: {}", state.project_path);
             }
             Err(error) => state.status = format!("Ошибка открытия: {error}"),
@@ -704,15 +1328,29 @@ fn editor_ui(
 fn simulate_scene(
     time: Res<Time>,
     state: Res<EditorState>,
-    mut objects: Query<(&mut Transform, &mut EditorObject)>,
+    mut objects: Query<(&mut Transform, &mut EditorObject, Option<&CharacterLimb>)>,
 ) {
-    if !state.playing {
-        return;
-    }
-
+    let elapsed = time.elapsed_secs();
     let dt = time.delta_secs().min(0.05);
-    for (mut transform, mut object) in &mut objects {
-        if object.anchored {
+
+    for (mut transform, mut object, character_limb) in &mut objects {
+        if let Some(limb) = character_limb {
+            if state.playing {
+                let swing = elapsed.sin() * 0.58;
+                let angle = match limb.role {
+                    LimbRole::LeftArm => swing,
+                    LimbRole::RightArm => -swing,
+                    LimbRole::LeftLeg => -swing,
+                    LimbRole::RightLeg => swing,
+                    LimbRole::Torso | LimbRole::Head => 0.0,
+                };
+                transform.rotation = limb.base_rotation * Quat::from_rotation_x(angle);
+            } else {
+                transform.rotation = limb.base_rotation;
+            }
+        }
+
+        if !state.playing || object.anchored {
             continue;
         }
 
