@@ -31,6 +31,31 @@ pub struct ScenePart {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AvatarColors {
+    pub head: [f32; 3],
+    pub torso: [f32; 3],
+    pub left_arm: [f32; 3],
+    pub right_arm: [f32; 3],
+    pub left_leg: [f32; 3],
+    pub right_leg: [f32; 3],
+}
+
+impl Default for AvatarColors {
+    fn default() -> Self {
+        // Classic Roblox blocky "noob" palette, used when a place does not
+        // contain a saved StarterCharacter/BodyColors object.
+        Self {
+            head: [1.0, 0.80, 0.0],
+            torso: [0.05, 0.40, 0.90],
+            left_arm: [1.0, 0.80, 0.0],
+            right_arm: [1.0, 0.80, 0.0],
+            left_leg: [0.20, 0.65, 0.30],
+            right_leg: [0.20, 0.65, 0.30],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SceneDocument {
     pub format: String,
     pub version: u32,
@@ -38,6 +63,9 @@ pub struct SceneDocument {
     pub instance_count: usize,
     pub parts: Vec<ScenePart>,
     pub script_count: usize,
+    pub spawn_position: [f32; 3],
+    pub avatar_colors: AvatarColors,
+    pub has_saved_body_colors: bool,
     pub warnings: Vec<String>,
 }
 
@@ -66,6 +94,9 @@ pub fn import_place(path: &Path) -> Result<SceneDocument> {
     let mut mesh_count = 0usize;
     let mut terrain_count = 0usize;
     let mut warnings = Vec::new();
+    let mut avatar_colors = AvatarColors::default();
+    let mut has_saved_body_colors = false;
+    let mut spawn_position: Option<[f32; 3]> = None;
 
     for instance in dom.descendants() {
         instance_count += 1;
@@ -79,13 +110,48 @@ pub fn import_place(path: &Path) -> Result<SceneDocument> {
             terrain_count += 1;
         }
 
+        if class_name == "BodyColors" {
+            if let Some(color) = read_color_property(instance, "HeadColor3") {
+                avatar_colors.head = color;
+                has_saved_body_colors = true;
+            }
+            if let Some(color) = read_color_property(instance, "TorsoColor3") {
+                avatar_colors.torso = color;
+                has_saved_body_colors = true;
+            }
+            if let Some(color) = read_color_property(instance, "LeftArmColor3") {
+                avatar_colors.left_arm = color;
+                has_saved_body_colors = true;
+            }
+            if let Some(color) = read_color_property(instance, "RightArmColor3") {
+                avatar_colors.right_arm = color;
+                has_saved_body_colors = true;
+            }
+            if let Some(color) = read_color_property(instance, "LeftLegColor3") {
+                avatar_colors.left_leg = color;
+                has_saved_body_colors = true;
+            }
+            if let Some(color) = read_color_property(instance, "RightLegColor3") {
+                avatar_colors.right_leg = color;
+                has_saved_body_colors = true;
+            }
+        }
+
         if PART_CLASSES.contains(&class_name) {
             let position = read_position(instance);
-            let size = read_vector3(instance, "Size").unwrap_or([4.0, 1.0, 2.0]);
+            let size = sanitize_size(read_vector3(instance, "Size").unwrap_or([4.0, 1.0, 2.0]));
             let color = read_color(instance).unwrap_or([0.64, 0.64, 0.67]);
             let transparency = read_number(instance, "Transparency")
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0);
+
+            if class_name == "SpawnLocation" && spawn_position.is_none() {
+                spawn_position = Some([
+                    position[0],
+                    position[1] + size[1] * 0.5 + 0.025,
+                    position[2],
+                ]);
+            }
 
             if matches!(class_name, "MeshPart" | "UnionOperation" | "WedgePart" | "CornerWedgePart" | "TrussPart") {
                 mesh_count += 1;
@@ -95,7 +161,7 @@ pub fn import_place(path: &Path) -> Result<SceneDocument> {
                 name: instance.name.clone(),
                 class_name: class_name.to_owned(),
                 position,
-                size: sanitize_size(size),
+                size,
                 color: color.map(|channel| channel.clamp(0.0, 1.0)),
                 transparency,
                 anchored: read_bool(instance, "Anchored").unwrap_or(false),
@@ -104,12 +170,14 @@ pub fn import_place(path: &Path) -> Result<SceneDocument> {
         }
     }
 
+    let spawn_position = spawn_position.unwrap_or_else(|| find_default_spawn(&parts));
+
     if parts.is_empty() {
         warnings.push("No supported BasePart objects were found in this place.".to_owned());
     }
     if script_count > 0 {
         warnings.push(format!(
-            "{script_count} Luau script(s) were found but are not executed by this first runtime."
+            "{script_count} Luau script(s) were found but are not executed by this runtime yet."
         ));
     }
     if mesh_count > 0 {
@@ -119,10 +187,20 @@ pub fn import_place(path: &Path) -> Result<SceneDocument> {
     }
     if terrain_count > 0 {
         warnings.push(
-            "Terrain voxel data is detected but is not rendered by the first runtime.".to_owned(),
+            "Terrain voxel data is detected but is not rendered by the current runtime.".to_owned(),
+        );
+    }
+    if !has_saved_body_colors {
+        warnings.push(
+            "No saved BodyColors were found. A classic Roblox blocky avatar palette is used."
+                .to_owned(),
         );
     }
     if !parts.is_empty() {
+        warnings.push(
+            "Player avatar is generated locally. Custom avatar meshes, face textures, hair and layered clothing are not imported yet."
+                .to_owned(),
+        );
         warnings.push(
             "Part rotation, textures, decals, Roblox lighting and advanced materials are not yet transferred."
                 .to_owned(),
@@ -137,13 +215,40 @@ pub fn import_place(path: &Path) -> Result<SceneDocument> {
 
     Ok(SceneDocument {
         format: "RBX2EXE-scene".to_owned(),
-        version: 1,
+        version: 2,
         source_file,
         instance_count,
         parts,
         script_count,
+        spawn_position,
+        avatar_colors,
+        has_saved_body_colors,
         warnings,
     })
+}
+
+fn find_default_spawn(parts: &[ScenePart]) -> [f32; 3] {
+    let candidate = parts
+        .iter()
+        .filter(|part| {
+            part.can_collide
+                && part.transparency < 0.98
+                && part.size[1] <= 4.0
+                && part.size[0] * part.size[2] >= 16.0
+        })
+        .max_by(|a, b| {
+            (a.size[0] * a.size[2]).total_cmp(&(b.size[0] * b.size[2]))
+        });
+
+    if let Some(part) = candidate {
+        [
+            part.position[0],
+            part.position[1] + part.size[1] * 0.5 + 0.025,
+            part.position[2],
+        ]
+    } else {
+        [0.0, 3.0, 0.0]
+    }
 }
 
 fn property<'a>(
@@ -182,6 +287,22 @@ fn read_vector3(instance: &rbx_dom_weak::Instance, name: &str) -> Option<[f32; 3
 fn read_color(instance: &rbx_dom_weak::Instance) -> Option<[f32; 3]> {
     match property(instance, "Color")? {
         Variant::Color3(value) => Some([value.r, value.g, value.b]),
+        Variant::Color3uint8(value) => Some([
+            value.r as f32 / 255.0,
+            value.g as f32 / 255.0,
+            value.b as f32 / 255.0,
+        ]),
+        _ => None,
+    }
+}
+
+fn read_color_property(instance: &rbx_dom_weak::Instance, name: &str) -> Option<[f32; 3]> {
+    match property(instance, name)? {
+        Variant::Color3(value) => Some([
+            value.r.clamp(0.0, 1.0),
+            value.g.clamp(0.0, 1.0),
+            value.b.clamp(0.0, 1.0),
+        ]),
         Variant::Color3uint8(value) => Some([
             value.r as f32 / 255.0,
             value.g as f32 / 255.0,

@@ -1,13 +1,19 @@
 mod importer;
 mod package;
 
-use importer::{import_place, SceneDocument};
+use importer::{import_place, AvatarColors, SceneDocument};
 use macroquad::prelude::*;
 use rfd::FileDialog;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const STUD_SCALE: f32 = 0.28;
 const MAX_VISIBLE_PARTS: usize = 60_000;
+const PLAYER_RADIUS: f32 = 0.34;
+const PLAYER_HEIGHT: f32 = 5.05 * STUD_SCALE;
+const WALK_SPEED: f32 = 16.0 * STUD_SCALE;
+const RUN_SPEED: f32 = 24.0 * STUD_SCALE;
+const JUMP_SPEED: f32 = 50.0 * STUD_SCALE;
+const GRAVITY: f32 = 196.2 * STUD_SCALE;
 
 fn window_conf() -> Conf {
     Conf {
@@ -18,6 +24,31 @@ fn window_conf() -> Conf {
         high_dpi: true,
         sample_count: 4,
         ..Default::default()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PlayerState {
+    feet: Vec3,
+    vertical_velocity: f32,
+    yaw: f32,
+    walk_phase: f32,
+    grounded: bool,
+}
+
+impl PlayerState {
+    fn spawn(scene: &SceneDocument) -> Self {
+        Self {
+            feet: vec3(
+                scene.spawn_position[0] * STUD_SCALE,
+                scene.spawn_position[1] * STUD_SCALE,
+                scene.spawn_position[2] * STUD_SCALE,
+            ),
+            vertical_velocity: 0.0,
+            yaw: 0.0,
+            walk_phase: 0.0,
+            grounded: true,
+        }
     }
 }
 
@@ -64,13 +95,7 @@ async fn run_editor() {
             WHITE,
         );
 
-        let open_clicked = draw_button(
-            Rect::new(34.0, 205.0, 260.0, 54.0),
-            "SELECT PLACE FILE",
-            true,
-        );
-
-        if open_clicked {
+        if draw_button(Rect::new(34.0, 205.0, 260.0, 54.0), "SELECT PLACE FILE", true) {
             if let Some(path) = FileDialog::new()
                 .add_filter("Roblox place", &["rbxl", "rbxlx"])
                 .pick_file()
@@ -78,7 +103,7 @@ async fn run_editor() {
                 match import_place(&path) {
                     Ok(loaded) => {
                         status = format!(
-                            "Loaded {}: {} instances, {} parts.",
+                            "Loaded {}: {} instances, {} parts. Player spawn ready.",
                             path.file_name().and_then(|v| v.to_str()).unwrap_or("place"),
                             loaded.instance_count,
                             loaded.parts.len()
@@ -104,7 +129,6 @@ async fn run_editor() {
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "No file selected".to_owned());
-
         draw_text(
             &truncate_text(&source_label, 96),
             56.0,
@@ -117,9 +141,10 @@ async fn run_editor() {
             draw_stat("INSTANCES", &current.instance_count.to_string(), 56.0, 401.0);
             draw_stat("PARTS", &current.parts.len().to_string(), 270.0, 401.0);
             draw_stat("SCRIPTS", &current.script_count.to_string(), 470.0, 401.0);
+            draw_stat("PLAYER", "R15 BLOCKY", 650.0, 401.0);
         } else {
             draw_text(
-                "Choose a place file to inspect its scene.",
+                "Choose a place file to inspect its scene and player spawn.",
                 56.0,
                 407.0,
                 17.0,
@@ -130,11 +155,7 @@ async fn run_editor() {
         let button_y = 488.0;
         let has_scene = scene.is_some();
 
-        if draw_button(
-            Rect::new(34.0, button_y, 220.0, 54.0),
-            "PREVIEW SCENE",
-            has_scene,
-        ) {
+        if draw_button(Rect::new(34.0, button_y, 220.0, 54.0), "PREVIEW GAME", has_scene) {
             if let Some(current) = scene.clone() {
                 run_game(current, true).await;
             }
@@ -161,7 +182,6 @@ async fn run_editor() {
                     if output_path.extension().is_none() {
                         output_path.set_extension("exe");
                     }
-
                     match package::build_standalone_exe(&output_path, current) {
                         Ok(()) => {
                             status = format!("Built standalone EXE: {}", output_path.display());
@@ -176,19 +196,19 @@ async fn run_editor() {
             }
         }
 
-        draw_text("CURRENT MVP SUPPORT", 34.0, 590.0, 17.0, Color::from_rgba(105, 179, 255, 255));
+        draw_text("PLAYER RUNTIME", 34.0, 590.0, 17.0, Color::from_rgba(105, 179, 255, 255));
         draw_text(
-            "3D Part boxes, position, size, color, transparency and basic free-fly camera.",
+            "Roblox-style blocky avatar, third-person camera, WASD movement and jump.",
             34.0,
             620.0,
             17.0,
             Color::from_rgba(209, 213, 219, 255),
         );
         draw_text(
-            "Scripts, meshes, terrain voxels, textures and full Roblox physics/API are not implemented yet.",
+            "Custom avatar meshes, face textures, hair, layered clothing and Luau are not implemented yet.",
             34.0,
             649.0,
-            16.0,
+            15.0,
             Color::from_rgba(245, 180, 95, 255),
         );
 
@@ -197,8 +217,20 @@ async fn run_editor() {
         } else {
             Color::from_rgba(134, 220, 166, 255)
         };
-        draw_rectangle(0.0, screen_height() - 46.0, screen_width(), 46.0, Color::from_rgba(20, 25, 35, 255));
-        draw_text(&truncate_text(&status, 130), 34.0, screen_height() - 17.0, 16.0, status_color);
+        draw_rectangle(
+            0.0,
+            screen_height() - 46.0,
+            screen_width(),
+            46.0,
+            Color::from_rgba(20, 25, 35, 255),
+        );
+        draw_text(
+            &truncate_text(&status, 130),
+            34.0,
+            screen_height() - 17.0,
+            16.0,
+            status_color,
+        );
 
         next_frame().await;
     }
@@ -269,67 +301,109 @@ fn truncate_text(value: &str, max_chars: usize) -> String {
 }
 
 async fn run_game(scene: SceneDocument, return_to_editor: bool) {
-    let center = scene_center(&scene);
-    let radius = scene_radius(&scene).max(18.0);
-    let mut camera_position = center + vec3(radius, radius * 0.72, radius);
-    let mut yaw = -std::f32::consts::FRAC_PI_4;
-    let mut pitch = -0.32f32;
+    let spawn = PlayerState::spawn(&scene);
+    let mut player = spawn;
+    let mut camera_yaw = 0.0f32;
+    let mut camera_pitch = -0.12f32;
     let mut previous_mouse = {
         let (x, y) = mouse_position();
         vec2(x, y)
     };
+    let mut respawn_message = 0.0f32;
 
     loop {
-        let delta_time = get_frame_time().min(0.05);
-        let speed = if is_key_down(KeyCode::LeftShift) { 90.0 } else { 35.0 };
-        let forward = vec3(yaw.sin(), 0.0, -yaw.cos()).normalize();
-        let right = vec3(-forward.z, 0.0, forward.x).normalize();
+        let dt = get_frame_time().clamp(0.001, 0.05);
 
+        // Third-person camera orbit. Hold the right mouse button to look around.
         if is_mouse_button_down(MouseButton::Right) {
             let (mouse_x, mouse_y) = mouse_position();
             let current_mouse = vec2(mouse_x, mouse_y);
             let delta = current_mouse - previous_mouse;
-            yaw -= delta.x * 0.004;
-            pitch = (pitch - delta.y * 0.004).clamp(-1.45, 1.45);
+            camera_yaw -= delta.x * 0.0045;
+            camera_pitch = (camera_pitch + delta.y * 0.0035).clamp(-0.85, 0.35);
             previous_mouse = current_mouse;
         } else {
             let (mouse_x, mouse_y) = mouse_position();
             previous_mouse = vec2(mouse_x, mouse_y);
         }
 
-        if is_key_down(KeyCode::W) {
-            camera_position += forward * speed * delta_time;
-        }
-        if is_key_down(KeyCode::S) {
-            camera_position -= forward * speed * delta_time;
-        }
-        if is_key_down(KeyCode::D) {
-            camera_position += right * speed * delta_time;
-        }
-        if is_key_down(KeyCode::A) {
-            camera_position -= right * speed * delta_time;
-        }
-        if is_key_down(KeyCode::Space) {
-            camera_position.y += speed * delta_time;
-        }
-        if is_key_down(KeyCode::LeftControl) {
-            camera_position.y -= speed * delta_time;
+        let camera_forward = vec3(camera_yaw.sin(), 0.0, -camera_yaw.cos()).normalize();
+        let camera_right = vec3(camera_yaw.cos(), 0.0, camera_yaw.sin()).normalize();
+        let forward_input =
+            (is_key_down(KeyCode::W) as i32 - is_key_down(KeyCode::S) as i32) as f32;
+        let side_input =
+            (is_key_down(KeyCode::D) as i32 - is_key_down(KeyCode::A) as i32) as f32;
+        let mut move_direction = camera_forward * forward_input + camera_right * side_input;
+
+        if move_direction.length_squared() > 0.001 {
+            move_direction = move_direction.normalize();
+            player.yaw = move_direction.x.atan2(-move_direction.z);
+            let speed = if is_key_down(KeyCode::LeftShift) {
+                RUN_SPEED
+            } else {
+                WALK_SPEED
+            };
+            let horizontal_step = move_direction * speed * dt;
+            move_player_horizontal(&scene, &mut player, horizontal_step);
+            player.walk_phase += dt * if speed == RUN_SPEED { 13.0 } else { 9.0 };
         }
 
-        let view_direction = vec3(
-            yaw.sin() * pitch.cos(),
-            pitch.sin(),
-            -yaw.cos() * pitch.cos(),
-        )
-        .normalize();
+        if is_key_pressed(KeyCode::Space) && player.grounded {
+            player.vertical_velocity = JUMP_SPEED;
+            player.grounded = false;
+        }
+
+        player.vertical_velocity -= GRAVITY * dt;
+        let next_y = player.feet.y + player.vertical_velocity * dt;
+
+        if player.vertical_velocity <= 0.0 {
+            if let Some(ground_y) = ground_height_at(
+                &scene,
+                player.feet.x,
+                player.feet.z,
+                player.feet.y + 0.18,
+            ) {
+                if player.feet.y >= ground_y - 0.08 && next_y <= ground_y + 0.025 {
+                    player.feet.y = ground_y;
+                    player.vertical_velocity = 0.0;
+                    player.grounded = true;
+                } else {
+                    player.feet.y = next_y;
+                    player.grounded = false;
+                }
+            } else {
+                player.feet.y = next_y;
+                player.grounded = false;
+            }
+        } else {
+            player.feet.y = next_y;
+            player.grounded = false;
+        }
+
+        // If a player falls out of the map, return to the original spawn point.
+        if player.feet.y < spawn.feet.y - 30.0 * STUD_SCALE {
+            player = spawn;
+            respawn_message = 2.0;
+        }
+        respawn_message = (respawn_message - dt).max(0.0);
 
         clear_background(Color::from_rgba(120, 157, 190, 255));
+
+        let look_target = player.feet + vec3(0.0, 3.05 * STUD_SCALE, 0.0);
+        let camera_direction = vec3(
+            camera_yaw.sin() * camera_pitch.cos(),
+            camera_pitch.sin(),
+            -camera_yaw.cos() * camera_pitch.cos(),
+        )
+        .normalize();
+        let camera_position = look_target - camera_direction * (7.5 * STUD_SCALE);
+
         set_camera(&Camera3D {
             position: camera_position,
-            target: camera_position + view_direction,
+            target: look_target,
             up: vec3(0.0, 1.0, 0.0),
-            fovy: 60.0f32.to_radians(),
-            z_near: 0.05,
+            fovy: 70.0f32.to_radians(),
+            z_near: 0.03,
             z_far: 100_000.0,
             ..Default::default()
         });
@@ -360,72 +434,236 @@ async fn run_game(scene: SceneDocument, return_to_editor: bool) {
             draw_cube(position, size, None, color);
         }
 
+        draw_player_avatar(player, &scene.avatar_colors);
+
         set_default_camera();
-        draw_rectangle(0.0, 0.0, screen_width(), 76.0, Color::from_rgba(12, 17, 25, 225));
-        draw_text("RBX2EXE OFFLINE RUNTIME", 24.0, 33.0, 22.0, WHITE);
+        draw_rectangle(0.0, 0.0, screen_width(), 82.0, Color::from_rgba(12, 17, 25, 225));
+        draw_text("RBX2EXE OFFLINE RUNTIME", 24.0, 31.0, 21.0, WHITE);
         draw_text(
-            &format!("{} parts | {}", scene.parts.len(), scene.source_file),
+            &format!("{} | {} parts", scene.source_file, scene.parts.len()),
             24.0,
-            58.0,
+            56.0,
             15.0,
             Color::from_rgba(180, 194, 210, 255),
         );
+
         draw_text(
-            "WASD move  |  SPACE / CTRL up-down  |  SHIFT faster  |  HOLD RIGHT MOUSE to look  |  ESC exit",
+            "WASD move  |  SPACE jump  |  SHIFT run  |  HOLD RIGHT MOUSE to look  |  ESC exit",
             24.0,
             screen_height() - 20.0,
             16.0,
             WHITE,
         );
 
+        if respawn_message > 0.0 {
+            draw_rectangle(
+                screen_width() * 0.5 - 105.0,
+                100.0,
+                210.0,
+                36.0,
+                Color::from_rgba(10, 15, 20, 210),
+            );
+            draw_text(
+                "RESPAWNING...",
+                screen_width() * 0.5 - 76.0,
+                124.0,
+                18.0,
+                WHITE,
+            );
+        }
+
         if is_key_pressed(KeyCode::Escape) {
             break;
         }
-
         next_frame().await;
     }
 
     if !return_to_editor {
-        // The packaged EXE exits when its game window is closed.
+        // A packaged game exits when its window is closed.
     }
 }
 
-fn scene_center(scene: &SceneDocument) -> Vec3 {
-    if scene.parts.is_empty() {
-        return vec3(0.0, 0.0, 0.0);
+fn move_player_horizontal(scene: &SceneDocument, player: &mut PlayerState, step: Vec3) {
+    let next_x = player.feet.x + step.x;
+    if !collides_at(scene, next_x, player.feet.z, player.feet.y) {
+        player.feet.x = next_x;
     }
 
-    let mut min = vec3(f32::MAX, f32::MAX, f32::MAX);
-    let mut max = vec3(f32::MIN, f32::MIN, f32::MIN);
+    let next_z = player.feet.z + step.z;
+    if !collides_at(scene, player.feet.x, next_z, player.feet.y) {
+        player.feet.z = next_z;
+    }
+}
+
+fn collides_at(scene: &SceneDocument, x: f32, z: f32, feet_y: f32) -> bool {
+    for part in &scene.parts {
+        if !part.can_collide || part.transparency >= 0.98 {
+            continue;
+        }
+
+        let center_x = part.position[0] * STUD_SCALE;
+        let center_y = part.position[1] * STUD_SCALE;
+        let center_z = part.position[2] * STUD_SCALE;
+        let half_x = part.size[0] * STUD_SCALE * 0.5;
+        let half_y = part.size[1] * STUD_SCALE * 0.5;
+        let half_z = part.size[2] * STUD_SCALE * 0.5;
+
+        let min_y = center_y - half_y;
+        let max_y = center_y + half_y;
+
+        let overlaps_x = x + PLAYER_RADIUS > center_x - half_x
+            && x - PLAYER_RADIUS < center_x + half_x;
+        let overlaps_z = z + PLAYER_RADIUS > center_z - half_z
+            && z - PLAYER_RADIUS < center_z + half_z;
+        let overlaps_y = feet_y < max_y - 0.025 && feet_y + PLAYER_HEIGHT > min_y + 0.025;
+
+        if overlaps_x && overlaps_z && overlaps_y {
+            return true;
+        }
+    }
+    false
+}
+
+fn ground_height_at(scene: &SceneDocument, x: f32, z: f32, max_height: f32) -> Option<f32> {
+    let mut best: Option<f32> = None;
 
     for part in &scene.parts {
-        let position = vec3(part.position[0], part.position[1], part.position[2]);
-        let half = vec3(part.size[0], part.size[1], part.size[2]) * 0.5;
-        min = min.min(position - half);
-        max = max.max(position + half);
+        if !part.can_collide || part.transparency >= 0.98 {
+            continue;
+        }
+
+        let center_x = part.position[0] * STUD_SCALE;
+        let center_y = part.position[1] * STUD_SCALE;
+        let center_z = part.position[2] * STUD_SCALE;
+        let half_x = part.size[0] * STUD_SCALE * 0.5;
+        let half_y = part.size[1] * STUD_SCALE * 0.5;
+        let half_z = part.size[2] * STUD_SCALE * 0.5;
+        let top = center_y + half_y;
+
+        let covers_player = x + PLAYER_RADIUS * 0.65 >= center_x - half_x
+            && x - PLAYER_RADIUS * 0.65 <= center_x + half_x
+            && z + PLAYER_RADIUS * 0.65 >= center_z - half_z
+            && z - PLAYER_RADIUS * 0.65 <= center_z + half_z;
+
+        if covers_player && top <= max_height {
+            best = Some(best.map_or(top, |current| current.max(top)));
+        }
     }
 
-    (min + max) * (0.5 * STUD_SCALE)
+    best
 }
 
-fn scene_radius(scene: &SceneDocument) -> f32 {
-    let mut max_distance = 0.0f32;
-    for part in &scene.parts {
-        let distance = vec3(part.position[0], part.position[1], part.position[2]).length()
-            + vec3(part.size[0], part.size[1], part.size[2]).length() * 0.5;
-        max_distance = max_distance.max(distance);
-    }
-    max_distance * STUD_SCALE * 0.7
+fn draw_player_avatar(player: PlayerState, colors: &AvatarColors) {
+    let root = player.feet;
+    let yaw = player.yaw;
+    let moving = player.walk_phase.sin();
+    let leg_swing = if player.grounded { moving * 0.28 } else { 0.0 };
+    let arm_swing = -leg_swing * 0.85;
+
+    let head = to_color(colors.head);
+    let torso = to_color(colors.torso);
+    let left_arm = to_color(colors.left_arm);
+    let right_arm = to_color(colors.right_arm);
+    let left_leg = to_color(colors.left_leg);
+    let right_leg = to_color(colors.right_leg);
+    let dark_face = Color::from_rgba(25, 25, 25, 255);
+
+    // Blocky R15-style body: feet, lower/upper legs, two torso segments,
+    // two-section arms, hands and a separate head.
+    draw_avatar_box(root, yaw, [-0.46, 0.18, leg_swing * 0.55], [0.82, 0.36, 1.04], left_leg);
+    draw_avatar_box(root, yaw, [0.46, 0.18, -leg_swing * 0.55], [0.82, 0.36, 1.04], right_leg);
+
+    draw_avatar_box(root, yaw, [-0.46, 0.72, leg_swing * 0.95], [0.74, 0.92, 0.76], left_leg);
+    draw_avatar_box(root, yaw, [0.46, 0.72, -leg_swing * 0.95], [0.74, 0.92, 0.76], right_leg);
+
+    draw_avatar_box(root, yaw, [-0.46, 1.57, leg_swing * 0.45], [0.82, 0.92, 0.82], left_leg);
+    draw_avatar_box(root, yaw, [0.46, 1.57, -leg_swing * 0.45], [0.82, 0.92, 0.82], right_leg);
+
+    draw_avatar_box(root, yaw, [0.0, 2.47, 0.0], [1.56, 0.82, 0.86], torso);
+    draw_avatar_box(root, yaw, [0.0, 3.30, 0.0], [1.72, 0.96, 0.94], torso);
+
+    draw_avatar_box(root, yaw, [-1.03, 2.94, arm_swing * 0.55], [0.70, 0.92, 0.72], left_arm);
+    draw_avatar_box(root, yaw, [1.03, 2.94, -arm_swing * 0.55], [0.70, 0.92, 0.72], right_arm);
+    draw_avatar_box(root, yaw, [-1.03, 2.10, arm_swing], [0.64, 0.88, 0.66], left_arm);
+    draw_avatar_box(root, yaw, [1.03, 2.10, -arm_swing], [0.64, 0.88, 0.66], right_arm);
+    draw_avatar_box(root, yaw, [-1.03, 1.63, arm_swing * 1.12], [0.66, 0.40, 0.68], left_arm);
+    draw_avatar_box(root, yaw, [1.03, 1.63, -arm_swing * 1.12], [0.66, 0.40, 0.68], right_arm);
+
+    draw_avatar_box(root, yaw, [0.0, 4.47, 0.0], [1.12, 1.12, 1.12], head);
+
+    // Minimal Roblox-like face on the front (-Z) side of the head.
+    let eye_left = local_to_world(root, [-0.23, 4.57, -0.57], yaw);
+    let eye_right = local_to_world(root, [0.23, 4.57, -0.57], yaw);
+    draw_sphere(eye_left, 0.022, None, dark_face);
+    draw_sphere(eye_right, 0.022, None, dark_face);
+
+    let mouth_left = local_to_world(root, [-0.15, 4.31, -0.575], yaw);
+    let mouth_middle = local_to_world(root, [0.0, 4.28, -0.585], yaw);
+    let mouth_right = local_to_world(root, [0.15, 4.31, -0.575], yaw);
+    draw_line_3d(mouth_left, mouth_middle, dark_face);
+    draw_line_3d(mouth_middle, mouth_right, dark_face);
 }
 
-#[allow(dead_code)]
-fn _is_supported_source(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .as_str(),
-        "rbxl" | "rbxlx"
+fn draw_avatar_box(root: Vec3, yaw: f32, center_studs: [f32; 3], size_studs: [f32; 3], color: Color) {
+    let half = vec3(
+        size_studs[0] * STUD_SCALE * 0.5,
+        size_studs[1] * STUD_SCALE * 0.5,
+        size_studs[2] * STUD_SCALE * 0.5,
+    );
+    let local_center = vec3(
+        center_studs[0] * STUD_SCALE,
+        center_studs[1] * STUD_SCALE,
+        center_studs[2] * STUD_SCALE,
+    );
+
+    let local_corners = [
+        vec3(-half.x, -half.y, -half.z),
+        vec3(half.x, -half.y, -half.z),
+        vec3(half.x, half.y, -half.z),
+        vec3(-half.x, half.y, -half.z),
+        vec3(-half.x, -half.y, half.z),
+        vec3(half.x, -half.y, half.z),
+        vec3(half.x, half.y, half.z),
+        vec3(-half.x, half.y, half.z),
+    ];
+
+    let vertices = local_corners
+        .iter()
+        .map(|corner| {
+            let local = local_center + *corner;
+            Vertex::new2(local_to_world(root, [local.x / STUD_SCALE, local.y / STUD_SCALE, local.z / STUD_SCALE], yaw), vec2(0.0, 0.0), color)
+        })
+        .collect();
+
+    let mesh = Mesh {
+        vertices,
+        indices: vec![
+            0, 1, 2, 0, 2, 3,
+            4, 6, 5, 4, 7, 6,
+            0, 3, 7, 0, 7, 4,
+            1, 5, 6, 1, 6, 2,
+            0, 4, 5, 0, 5, 1,
+            3, 2, 6, 3, 6, 7,
+        ],
+        texture: None,
+    };
+    draw_mesh(&mesh);
+}
+
+fn local_to_world(root: Vec3, local_studs: [f32; 3], yaw: f32) -> Vec3 {
+    let x = local_studs[0] * STUD_SCALE;
+    let y = local_studs[1] * STUD_SCALE;
+    let z = local_studs[2] * STUD_SCALE;
+    let cosine = yaw.cos();
+    let sine = yaw.sin();
+    root + vec3(x * cosine + z * sine, y, -x * sine + z * cosine)
+}
+
+fn to_color(value: [f32; 3]) -> Color {
+    Color::new(
+        value[0].clamp(0.0, 1.0),
+        value[1].clamp(0.0, 1.0),
+        value[2].clamp(0.0, 1.0),
+        1.0,
     )
 }

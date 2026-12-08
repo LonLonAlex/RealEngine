@@ -91,7 +91,7 @@ fn read_scene_from_exe(executable: &Path) -> Result<Option<SceneDocument>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::importer::SceneDocument;
+    use crate::importer::{AvatarColors, SceneDocument};
 
     #[test]
     fn package_footer_magic_is_eight_bytes() {
@@ -103,17 +103,21 @@ mod tests {
     fn scene_document_round_trips_as_json() {
         let scene = SceneDocument {
             format: "RBX2EXE-scene".to_owned(),
-            version: 1,
+            version: 2,
             source_file: "test.rbxl".to_owned(),
             instance_count: 2,
             parts: Vec::new(),
             script_count: 0,
+            spawn_position: [0.0, 3.0, 0.0],
+            avatar_colors: AvatarColors::default(),
+            has_saved_body_colors: false,
             warnings: Vec::new(),
         };
 
         let encoded = serde_json::to_vec(&scene).unwrap();
         let decoded: SceneDocument = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded.source_file, "test.rbxl");
-        assert_eq!(decoded.version, 1);
+        assert_eq!(decoded.version, 2);
+        assert_eq!(decoded.spawn_position, [0.0, 3.0, 0.0]);
     }
 }
