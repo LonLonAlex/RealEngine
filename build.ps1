@@ -28,6 +28,8 @@ Write-Host "[3/5] Building the .rbxl binary converter..."
 New-Item -ItemType Directory -Force ".\build\bin\$Configuration" | Out-Null
 Push-Location ".\tools\rbxl-converter"
 try {
+    go mod tidy
+    if ($LASTEXITCODE -ne 0) { throw "Go dependency resolution failed." }
     go build -trimpath -ldflags="-s -w" -o "..\..\build\bin\$Configuration\RBX2RBXLX.exe" .
     if ($LASTEXITCODE -ne 0) { throw "RBXL converter build failed." }
 } finally {
