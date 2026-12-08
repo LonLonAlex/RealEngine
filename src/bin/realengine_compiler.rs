@@ -482,7 +482,7 @@ fn build_package(path: &Path, api_key: Option<&str>, avatar_username: Option<&st
     }
 
     let mut package = GamePackage {
-        format_version: 2,
+        format_version: 3,
         title: path.file_stem().and_then(|s| s.to_str()).unwrap_or("RobloxGame").to_string(),
         objects,
         gui,
@@ -917,7 +917,7 @@ fn run() -> Result<(), String> {
 
     let api_key = env::var("RE_ASSET_API_KEY").ok();
     let avatar_username = env::var("RE_ROBLOX_USERNAME").ok();
-    println!("RealEngine Compiler 0.3");
+    println!("RealEngine Compiler 0.4");
     println!("Importing: {}", input.display());
     let package = build_package(&input, api_key.as_deref(), avatar_username.as_deref())?;
     println!("Scene: {} objects, {} GUI elements, {} Luau scripts, {} textures embedded, avatar: {}.",
