@@ -29,6 +29,25 @@ third-party notices.
 The binary converter uses the open-source github.com/robloxapi/rbxfile parser.
 It does not execute Roblox code during conversion.
 
+### Roblox account sign-in
+
+RBX2EXE supports official Roblox OAuth sign-in from **Settings → Roblox**.
+Register a **public OAuth application** in the Roblox Creator Dashboard and add
+this exact redirect URL:
+
+    http://localhost:47231/oauth/callback
+
+Enable the `openid` and `profile` scopes, then paste the app's Client ID into
+Settings → Roblox. Choose the PKCE/public-client flow; do not put a Client Secret
+inside the desktop app. Click **Login with Roblox** to sign in on Roblox's own
+website. RBX2EXE stores the linked profile locally; it does not ask for or store
+your Roblox password or browser cookies.
+
+Roblox currently requires an ID-verified account to register and publish OAuth
+applications. OAuth registration and scope availability are controlled by
+Roblox. Account sign-in identifies the Roblox user; it does not by itself
+replace the Open Cloud API key used by the current asset downloader.
+
 ### Roblox cloud textures and images
 
 Roblox places usually store image and texture content as cloud asset IDs rather
