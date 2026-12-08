@@ -374,16 +374,43 @@ fn spawn_runtime_avatar(
     Ok(groups.len())
 }
 
-fn face_transform(face: i32) -> Transform {
-    let (translation, rotation) = match face {
-        0 => (Vec3::new(1.006, 0.0, 0.0), Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2)), // Right
-        2 => (Vec3::new(0.0, 0.0, 1.006), Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)), // Back
-        3 => (Vec3::new(-1.006, 0.0, 0.0), Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)), // Left
-        4 => (Vec3::new(0.0, 0.0, -1.006), Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)), // Front
-        5 => (Vec3::new(0.0, -1.006, 0.0), Quat::from_rotation_x(std::f32::consts::PI)), // Bottom
-        _ => (Vec3::new(0.0, 1.006, 0.0), Quat::IDENTITY), // Top
+fn face_transform(face: i32, half_size: Vec3) -> Transform {
+    // Plane3d::default() lies on local XZ. Size it to the actual Roblox
+    // part face instead of using a hard-coded 2x2 overlay.
+    let margin = 1.003;
+    let (translation, rotation, scale) = match face {
+        0 => (
+            Vec3::new(half_size.x + 0.006, 0.0, 0.0),
+            Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2),
+            Vec3::new(half_size.y * margin, 1.0, half_size.z * margin),
+        ), // Right
+        2 => (
+            Vec3::new(0.0, 0.0, half_size.z + 0.006),
+            Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+            Vec3::new(half_size.x * margin, half_size.y * margin, 1.0),
+        ), // Back
+        3 => (
+            Vec3::new(-half_size.x - 0.006, 0.0, 0.0),
+            Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            Vec3::new(half_size.y * margin, 1.0, half_size.z * margin),
+        ), // Left
+        4 => (
+            Vec3::new(0.0, 0.0, -half_size.z - 0.006),
+            Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            Vec3::new(half_size.x * margin, half_size.y * margin, 1.0),
+        ), // Front
+        5 => (
+            Vec3::new(0.0, -half_size.y - 0.006, 0.0),
+            Quat::from_rotation_x(std::f32::consts::PI),
+            Vec3::new(half_size.x * margin, 1.0, half_size.z * margin),
+        ), // Bottom
+        _ => (
+            Vec3::new(0.0, half_size.y + 0.006, 0.0),
+            Quat::IDENTITY,
+            Vec3::new(half_size.x * margin, 1.0, half_size.z * margin),
+        ), // Top
     };
-    Transform { translation, rotation, scale: Vec3::splat(1.002) }
+    Transform { translation, rotation, scale }
 }
 
 fn sample_gray(
@@ -596,7 +623,7 @@ fn setup_game(
                 let decal = commands.spawn((
                     Mesh3d(decal_mesh.clone()),
                     MeshMaterial3d(decal_material),
-                    face_transform(face_texture.face),
+                    face_transform(face_texture.face, Vec3::from_array(object.half_size)),
                     Name::new(format!("Texture {} / {}", object.name, face_texture.asset_id)),
                 )).id();
                 commands.entity(decal).set_parent(entity);
