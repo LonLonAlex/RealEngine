@@ -5,7 +5,7 @@ use bevy::{
     window::PrimaryWindow,
 };
 use bevy_egui::{egui, EguiContexts, EguiPlugin};
-use rhai::Engine;
+use mlua::{Lua, MultiValue, Value};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
@@ -1088,14 +1088,14 @@ fn editor_ui(
         scripts.documents.push(ScriptDocument {
             name: format!("Script{number}"),
             source: String::from(
-                "// RealEngine uses Rhai scripts.\n\
-                 print(\"Hello from RealEngine!\");\n\
+                "-- RealEngine uses Luau scripts.\n\
+                 print(\"Hello from RealEngine!\")\n\
                  \n\
-                 // Create a block at x=0, y=3, z=0:\n\
-                 spawn_block(0.0, 3.0, 0.0);\n\
+                 -- Create a block at x=0, y=3, z=0:\n\
+                 spawn_block(0, 3, 0)\n\
                  \n\
-                 // Move an object by its Object ID:\n\
-                 // set_object_position(1, 0.0, 2.0, 0.0);\n"
+                 -- Change an object's position by its Object ID:\n\
+                 -- set_object_position(1, 0, 2, 0)\n"
             ),
         });
         scripts.selected = Some(scripts.documents.len() - 1);
@@ -1116,57 +1116,79 @@ fn editor_ui(
     if let Some(source) = run_script_source {
         let queued = Arc::new(Mutex::new(Vec::<ScriptCommand>::new()));
         let print_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let lua = Lua::new();
 
-        let mut engine = Engine::new();
-        let print_target = print_lines.clone();
-        engine.on_print(move |line| {
-            if let Ok(mut output) = print_target.lock() {
-                output.push(line.to_string());
-            }
-        });
+        let setup_result: Result<(), mlua::Error> = (|| {
+            let print_target = print_lines.clone();
+            let print_function = lua.create_function(move |_, values: MultiValue| {
+                let message = values
+                    .iter()
+                    .map(|value| match value {
+                        Value::String(text) => text.to_string_lossy().to_string(),
+                        Value::Nil => "nil".to_string(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\t");
+                if let Ok(mut output) = print_target.lock() {
+                    output.push(message);
+                }
+                Ok(())
+            })?;
+            lua.globals().set("print", print_function)?;
 
-        let q = queued.clone();
-        engine.register_fn("spawn_block", move |x: f64, y: f64, z: f64| {
-            if let Ok(mut commands) = q.lock() {
-                commands.push(ScriptCommand::SpawnBlock(Vec3::new(x as f32, y as f32, z as f32)));
-            }
-        });
+            let q = queued.clone();
+            let spawn_block = lua.create_function(move |_, (x, y, z): (f64, f64, f64)| {
+                if let Ok(mut commands) = q.lock() {
+                    commands.push(ScriptCommand::SpawnBlock(Vec3::new(x as f32, y as f32, z as f32)));
+                }
+                Ok(())
+            })?;
+            lua.globals().set("spawn_block", spawn_block)?;
 
-        let q = queued.clone();
-        engine.register_fn("set_object_position", move |id: i64, x: f64, y: f64, z: f64| {
-            if let Ok(mut commands) = q.lock() {
-                commands.push(ScriptCommand::SetPosition(id as u32, Vec3::new(x as f32, y as f32, z as f32)));
-            }
-        });
+            let q = queued.clone();
+            let set_position = lua.create_function(move |_, (id, x, y, z): (u32, f64, f64, f64)| {
+                if let Ok(mut commands) = q.lock() {
+                    commands.push(ScriptCommand::SetPosition(id, Vec3::new(x as f32, y as f32, z as f32)));
+                }
+                Ok(())
+            })?;
+            lua.globals().set("set_object_position", set_position)?;
 
-        let q = queued.clone();
-        engine.register_fn("set_object_color", move |id: i64, r: f64, g: f64, b: f64| {
-            if let Ok(mut commands) = q.lock() {
-                commands.push(ScriptCommand::SetColor(id as u32, [
-                    r.clamp(0.0, 1.0) as f32,
-                    g.clamp(0.0, 1.0) as f32,
-                    b.clamp(0.0, 1.0) as f32,
-                    1.0,
-                ]));
-            }
-        });
+            let q = queued.clone();
+            let set_color = lua.create_function(move |_, (id, r, g, b): (u32, f64, f64, f64)| {
+                if let Ok(mut commands) = q.lock() {
+                    commands.push(ScriptCommand::SetColor(id, [
+                        r.clamp(0.0, 1.0) as f32,
+                        g.clamp(0.0, 1.0) as f32,
+                        b.clamp(0.0, 1.0) as f32,
+                        1.0,
+                    ]));
+                }
+                Ok(())
+            })?;
+            lua.globals().set("set_object_color", set_color)?;
 
-        let q = queued.clone();
-        engine.register_fn("set_anchored", move |id: i64, anchored: bool| {
-            if let Ok(mut commands) = q.lock() {
-                commands.push(ScriptCommand::SetAnchored(id as u32, anchored));
-            }
-        });
+            let q = queued.clone();
+            let set_anchored = lua.create_function(move |_, (id, anchored): (u32, bool)| {
+                if let Ok(mut commands) = q.lock() {
+                    commands.push(ScriptCommand::SetAnchored(id, anchored));
+                }
+                Ok(())
+            })?;
+            lua.globals().set("set_anchored", set_anchored)?;
 
-        let result = engine.eval::<rhai::Dynamic>(&source);
+            lua.load(&source).set_name("RealEngine Script").exec()
+        })();
+
         if let Ok(lines) = print_lines.lock() {
             for line in lines.iter() {
                 scripts.output.push(format!("> {line}"));
             }
         }
-        match result {
-            Ok(_) => scripts.output.push("✓ Script выполнен".to_string()),
-            Err(error) => scripts.output.push(format!("✕ Script error: {error}")),
+        match setup_result {
+            Ok(()) => scripts.output.push("✓ Luau Script выполнен".to_string()),
+            Err(error) => scripts.output.push(format!("✕ Luau Script error: {error}")),
         }
 
         let pending = queued.lock().map(|mut list| std::mem::take(&mut *list)).unwrap_or_default();
