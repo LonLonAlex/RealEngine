@@ -101,6 +101,11 @@ fn run() -> Result<()> {
     if let Some((tmp, place)) = unpack(&exe)? {
         env::set_var("RUSTUDIO_LOCAL_ASSETS", tmp.path());
         env::set_var("RUSTUDIO_OFFLINE", "1");
+        if env::args_os().nth(1).is_some_and(|a| a == "--check-package") {
+            rustudio_core::doc::Document::open(&place)
+                .map_err(|e| format!("Не удалось открыть плейс: {e}"))?;
+            return Ok(());
+        }
         return play(&place);
     }
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -118,10 +123,8 @@ fn run() -> Result<()> {
         p
     };
     match MessageDialog::new().set_title("RBX2EXE • Rustudio")
-        .set_description(place.display().to_string())
-        .set_buttons(MessageButtons::YesNoCancelCustom("Создать EXE".into(), "Играть".into(), "Отмена".into())).show() {
-        MessageDialogResult::Custom(s) if s == "Играть" => return play(&place),
-        MessageDialogResult::Custom(s) if s == "Создать EXE" => (),
+        .set_description(format!("{}\n\nСоздать EXE?\nДа — сохранить игру в EXE.\nНет — запустить плейс сейчас.", place.display()))
+        .set_buttons(MessageButtons::YesNoCancel).show() {
         MessageDialogResult::Yes => (),
         MessageDialogResult::No => return play(&place),
         _ => return Ok(()),

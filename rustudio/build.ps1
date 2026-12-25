@@ -36,4 +36,8 @@ try {
         if ($p.ExitCode -ne 0) { throw "Failed $params" }
     }
     if ((Get-Item $dst).Length -le (Get-Item dist/RBX2EXE.exe).Length) { throw 'Missing payload' }
+    Remove-Item -LiteralPath $src
+    $game = Start-Process -FilePath $dst -ArgumentList '--check-package' -PassThru
+    if (!$game.WaitForExit(90000)) { $game.Kill(); throw 'Game check timed out' }
+    if ($game.ExitCode -ne 0) { throw 'Embedded place failed to load' }
 } finally { Remove-Item -Recurse -Force $test }
